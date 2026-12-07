@@ -1,0 +1,132 @@
+#What Is Docker
+
+#when building apps, there needs to be a methodical technical solution to support different versions and dependencies.
+#For example, if an app uses node backend, react frontend, and a database, there needs to be a method of ensuring
+#that all developers have the same node versions on their machines (with required dependencies installed);
+#the same goes for the react frontend. The CI server must also support the versions of node running on the developers
+#systems. 
+#Containers provide a solution to the versioning and dependdency issue by packaging apps along with all their 
+#dependencies needed to run the app to ensure that every machine with docker runs the app the same.
+#Containers and Images will be explained, and where the images come from
+
+#Container - an ordinary process on a computer, like a Node.js server, that runs in isolation. 
+#Containers get:
+#-Own filesystem: Containers only see the files they were started with - own operating system files, own Node.js
+#, own libraries. Container can't see other files on the computer; other projects on the computer can't see 
+#the container's files.
+#- Own view of the system: can seee its own processes, own network interface, and own hostname; not the rest of the
+# machine.
+#- able to set limits: can cap memory capacity and cpu usage.
+
+#everything an application needs resides inside a container, so no need to see what is installed on the machine
+#elsewhere outside the container. It is possible to have the version of node Node.js 22 in one container while 
+#another project runs an older Node.js in another, and neither is aware of the other. Deleting a container changes
+# nothing on the computer.
+
+#Usually use a single container for each part of an app, so one for Node backend, and one for database. 
+#Start, stop and replace each one separately.
+
+#Vm vs Container
+#VMs pretend to be new computers (they also isolate software like containers, but they pretend to be distinct 
+#computers). A vm will boot a complete operating system, including a kernel, which is the core of an os that
+#talks and deals with a computer's hardware.
+#Meanwhie, a container is still recognised as a process on the user's computer, so basically it shares the machine's
+#kernel. Containers dont boot operating systems. This ensures fast start (seconds only), and many of them can 
+#be provisioned on the same system.
+
+#Vm's have more powerful isolation mechanisms; the containers are separated by the machine's kernel, while VM's
+#separation extends to the hardware boundary created by the hypervisor.
+
+#You will usually use both. CLoud servers usually are vm's that run many containers each. macOS and Windows support
+#Docker Desktop to run Linux Containers inside a small LinuxVM, which it manages for you, and this is because 
+#Linux containers require a linux kernel to share.
+
+
+#Images
+#Containers are isolated processes possessing their own filesystems; these files come from images.
+#An image is a packaging of everything neeeded for the container to start: operating files, language runtime, 
+#application dependencies and code, settings like which command to run. The example Node app would have an
+#image containing Node.js, the app's node_modules, its source, and says "run node src/index.js"
+
+#Two properties that make images useful
+#-images are immutable. Never change, so ten containers started from the same image start exactly the same files
+#, not affected by time (today or next month). Changing an image requires building a new one.
+#-Images are made of layers. Each layer consists of file changes (adding x files, changing y files). A Node.js image
+#is a debain base layer with extra layers that add Node.js. An image for your app starts from that and adds
+#layers with your dependencies and code, you never package Node.js yourself.
+
+#Starting a container uses the image's layers as they are and adds one thin writable layer of its own on top.
+#Anything written by the running app, like new database entries, goes into that writable layer, not into the image.
+
+#Explaining two things you will run into early:
+#-One image, amny containers. Containers do not copy the image. Rather, they share its layers, making starting a 
+#second container from the same image cheap
+#-Removing a container removes what it wrote. The writable layer is part of the container. Deleting a container
+#deletes writes made by the app that are stored in the writable layer belonging to the container. To keep data,
+#you must store it outside the container; can keep data with volumes and bind mounts.
+
+#Also, images share layers. Every image built on the same Debian base stores that base layer once, and downloads it
+# once.
+
+#Docker Desktop shows image layer information. 
+
+#You build your own images from a recipe called a Dockerfile. Further guides discuss writing a Dockerfile and 
+#image layers and build cache workings.
+
+#Where images come from 
+#Build once share model. A registry is a service that stores images so anyone with access can pull them. Docker Hub 
+#(docker.io) is the public registry of Docker and the default one. Without naming a registry, Docker uses 
+#Docker Hub. Other options: GitHub Container Registry, Amazon ECR, Azure Container Registry, and Google Artifact 
+#Registry; companies often run their own registries.
+
+#Clarifying definitions
+# A registry: the service, like Docker Hub
+#A repository: A named collection of images inside a registry, usually for a single app. library/node holds Node.js
+# images. A team's cutom app would have its own repository inside the registry.
+#A tage: names an image inside a repository, usually a version or variant: 22. 22-slim, 1.0, latest. An image
+#can have several tags.
+
+#The three definitions make up the images name,
+lets says in docker.io/library/node:22-slim
+Registry docker.io (if you leave out defaults to Docker Hub)
+Repository library/node (required)
+Tage 22-slim (Docker uses latest)
+
+#The first section of a repository name is its namespace - a Docker Hub user or an organization. Docker official 
+#images reside inside a special library namespace, can be optionally left out. This means that node:22-slim
+#and docker.io/library/node:22-slim are the same image.
+
+#Download an image from a registry without running it with docker pull. 
+docker pull node:24-slim
+
+Pulling from library/node is the repository. Docker filled in the library namespace for you. Each line with an 
+ID is a layer being downloaded and unpacked. Already exists is layer sharing at work. This machine already had 
+another image built on the same Debian base, so Docker skipped downloading that layer. On a fresh machine, 
+you’d see Pull complete there instead. Digest is the image’s content fingerprint. A tag can be moved to a 
+newer image later, but a digest always means exactly these bytes. The last line is the full name, with the 
+registry and namespace filled in
+
+#images dont frequently need to be pulled by hand because docker run pulls the image it needs if it is not 
+#currently on the machine.
+
+#The registry decides who can pull. A public repo can be pulled by everyone; a private repo only by accounts you
+#grant access.
+
+#trusted images
+#Anyone can publish to Docker Hub, and an image name doesn't tell you who made it or whether it's maintained. Docker 
+#Hub marks a few kinds of trusted content with badges; start from there.
+
+#- Docker Official Images: Curated set of images for operating systems, language runtimes, and common tools: ubuntu,
+# alpine, node, python, mysql, etc .... They are documented and follow dockerfile best practises, and regularly 
+#updated. All are of the library namespace, so have shortest names.
+#- Docker Hardened Images:  minimal, production-ready images maintained by Docker with near-zero known vulnerabilities
+#, and come with signed security metadata such as a software bill of materials (SBOM) and provenance. Live in their 
+#own registry, so names begin with dhi.io, as in dhi.io/node; require free docker account singing in to pull them.
+#Theya re also free and open source under Apache2.0
+#- Verified Publisher images: Come from commercial software vendors whose identity Docker has verified.
+#- Docker-Sponsored Open Source images: come from open source projects in Docker's sponsorship program
+
+#Everything else on Docker Hub is community ontent. Much of it is excellent, but check who publishes it and 
+#how recently it was updated before you build on it.
+
+
