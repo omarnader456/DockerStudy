@@ -1,0 +1,205 @@
+#Run your first container
+
+#learning how to start a small todo app in a container and reaching it from the browser. Also, along the way run a 
+#second copy besides the first, change its configurations without touching its code, look inside it, and find out
+#what happens to the to-dos you added when the container goes away. 
+
+#To follow with the tutorial first install Docker Desktop or Docker ENgine. No need to install Node
+
+#Docker Engine runs containers on Linux without a desktop application. For a Mac or Windows computer, use Docker
+# Desktop
+
+#Docker convenience script - run on machine supporting linux distribution
+
+curl -fsSL https://get.docker.com | sudo sh
+
+#runs script with sh; keep in mind sh is a symbolic link, so could be pointing to bash, but running it here
+#will enable posix mode 
+
+#test with a test container to see if docker is installed
+sudo docker run hello-world
+
+#also test for docker engine installed first, reinstalling it if it already exists could cause problem
+#test with
+command -v docker
+#or
+ docker --version
+
+# first get the app's image
+#Containers always start from images: which is basically a read-only package holding the app, the runtime, and
+#everything else it needs. docker run downloads images from docker hub. The app used here is not published
+#on docker hub, so pull it from git repo with a single command
+
+docker build -t todo-app  https://github.com/docker/getting-started-todo-app.git
+
+#docker fetched the repo from github, then followed the instructions in its Dockerfile, and saved the result as an
+# image named todo-app. 
+
+docker image ls
+#this command lists the images on your machine. todo-app:latest is the name we gave the image, and the tag latest,
+#which automatically is added by docker if you dont add one.
+
+#to start a container from the image:
+docker run -d --name todo todo-app
+
+#-d means detached, so the container is run in the background and the terminal is given back to you. 
+#Docker prints the new container's id and get out of the way. If -d not specified, the app's output would stream
+#into your terminal until ctrl-c is pressed.
+
+#--name todo give the container a name to use in every later command, if one is not given then docker makes one up.
+#todo-app is the image to start from
+
+docker ps
+docker logs todo
+#docker ps lists running containers, and docker logs shows what the app has printed. The app says 
+#its listening on port 3000
+
+#tru using curl with the uri of the greeting route for the app
+
+curl http://localhost:3000/api/greeting
+
+#doesnt work because a container has its own network , separate from your machine; its port 3000 is not
+#your machine's port 3000. docker ps shows in the ports column 3000/tcp, but no arrow, so the container port
+#3000 is open inside the container and connected to nothing outside it.
+
+#If you want to reach the app, you publish a port; a rule that forwards traffic froma port on your machine to a 
+#port inside the container. Set it with -p when container is created, and can't add it to one that already exists. 
+#You have to remove the container and start a new one with the rule. docker rm -f stops a container and removes it in 
+#one go
+docker rm -f todo
+
+#remake container with -p
+docker run -d --name todo -p 3000:3000 todo-app
+
+#check it with 
+docker ps
+
+#now use 
+curl http://localhost:3000/api/greeting
+
+#-p 3000:3000 reads as host_port:container_port. Now the ports column shows 0.0.0.0:3000 -> 3000/tcp
+#so basically traffic arriving at your machine's port 3000, on any of its network addresses, goes to the container's
+#port 3000. The second entry is the same for ipv6 [;;].
+
+#start a second container from the same image on a different host port; keep in mind both numbers being 3000 
+#hides which is which.
+
+docker run -d --name todo-2 -p 8080:3000 todo-app
+
+#both containers listen on port 3000, and no conflict arises because each has its own container port 3000.
+#Only host ports have to be different because machine ports have to be unique. If you assigned host port 3000
+#then docker would refuse to start the second container because the port is already taken
+
+There are other ways to publish. Docker can also pick a free host port for you, publish every port an image 
+declares (-P), or bind a port to a single address such as 127.0.0.1. That last one matters: by default a 
+published port is reachable from other machines on your network, not just yours.
+
+#containers have their own data
+
+#even though image is shared, nothing after that is shared, so data of one container is not accessible
+#to another 
+
+#publish data with api call
+
+curl -X POST -H 'Content-Type: application/json' -d '{"name": "Buy Milk"}' http://localhost:3000/api/items
+
+#get data from container 1 on port 3000 and container 2 on port 8080
+
+curl http://localhost:3000/api/items
+curl http://localhost:8080/api/items
+
+#firt container has item buy milk, but second one is empty
+
+#image is read-only so cant have app write database to it; therefore, every container has a thin writable layer
+#on top of the image, which has everything written by the app including its sqlight database. Two containers have two
+#separate writtable layers, two separate lists
+
+#Looking inside a running container
+
+docker exec
+#this command runs a command inside a container that is already running. Use it to look around from the app's side
+
+docker exec todo ps aux
+docker exec todo ls -l /etc/todos
+docker exec todo hostname
+docker exec todo cat /etc/os-release
+
+#ps aux shows two processes: the app, as process 1, and the ps you just ran. Nothing else from your machine is 
+#visible. A container is a process, or a few, that docker keeps isolated from everything else.
+
+#ls -l /etc/todos finds sqlite database for the app inside the container's writable layer. Where log line from 
+#step 2 said it would be.
+
+#hostname is the container's id. The container has its own hostname and network, separate from your machine's.
+
+#/etc/os-release says debian whatever your machine runs. Containers files come from image not your computer
+
+#open shell inside container. -it connects your keyboard and terminal to it, and exit leaves it again. The 
+#container keeps running
+
+docker exec -it todo bash
+ls
+exit
+
+#configure the app with an environment variable
+
+#Apps commonly read settings from environment variables. This allows the same image to be run in different setups 
+#without being rebuilt. The to-do reads SQLITE_DB_LOCATION where to keep its database, and defaults to
+#/etc/todos/todo.db
+
+#environment variables are set when containers are created, just like ports.
+#Replace todo2 with one that keeps db somewhere else with -e
+
+docker rm -f todo-2
+docker run -d --name todo-2 -p 8080:3000 -e SQLITE_DB_LOCATION=/tmp/todos/todo.db todo-app
+docker exec todo-2 printenv SQLITE_DB_LOCATION
+docker logs todo-2 
+docker exec todo-2 ls /etc/todos
+docker exec todo-2 ls /tmp/todos
+
+#log line changed and dataabse is where you said. /etc/todos no longer exists in the new container; it was 
+#never in the image. The app todo created that directory when it started, in container's writable layer.
+
+#repeat -e for each env variable you need. --env-file used to state multiple env variables from a file
+
+Environment variables are fine for settings, and convenient for secrets on your own machine, but anyone who 
+can run docker inspect on the container can read them. Production setups usually pass secrets another way.
+
+#stop start and remove
+
+#containers run until they are stopped. Stop todo, then list containers 
+
+docker stop todo
+docker ps
+docker ps -a 
+docker start todo
+curl http://localhost:3000/api/items
+
+#docker ps only lists running containers, so not gonna show todo. docker ps -a shows all containers, todo still exists
+#so is shown (exited). stopped containers are not gone, their configurations and writable layers are still kept.
+#docker start start it again with the same name, port, and settings.
+
+#removing a container with docker rm deletes the container and its writable layer.
+
+docker stop todo
+docker rm todo
+docker run -d --name todo -p 3000:3000 todo-app
+curl http://localhost:3000/api/items
+
+#list empty even though container started from same image, just new writable layer, old writable layer which had
+#db is gone.
+
+#containers are meant to be disposable; designed to be replaced to upgrade, reconfigure, or recover, and anything
+#that only lives inside onse is lost when you do. Data you want to keep is placed outside the container
+
+#remove both containers; docker rm wont remove one that is still running'
+
+docker rm todo-2
+docker rm -f todo-2
+docker ps -a 
+
+#stop container first or use -f option, which stops and removes in one step. todo-app image still on machine 
+#, allowing new docker containers made with docker run to start in seconds. docker image rm todo-app removes the 
+#image
+
+ 
