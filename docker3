@@ -1,0 +1,183 @@
+#keeping data with volumes and bind mounts
+
+#consider replacing your container, perhaps to opt for a new image. This would cause the database entries of 
+#the todo app to be errased as they are part of the writablle layer of the container, and deleting the 
+#container deletes the writable layer. This default behavior is appropriate for most files, but not for data 
+#you care about. This lesson will preserve todo entries in two ways after watching them go: a named volume 
+#that docker manages, and a bind mount of a directory on your own disk. Also, we will make mounts readonly, 
+#and demonstrate the resulting behavior if the app attempts to write to the it, and deside which of the two 
+#methods to choose.
+
+#make sure youu aare using the image from github
+docker build -t todo-app http://github.com/docker/getting-started-todo-app.git
+
+#use also curl to talk to the api
+
+#the sqlite database for the app is stored inside the /etc/todos dir of the container in the todo.db folder
+
+#first start app, then add a todo, and list what is stored:
+
+docker run -d -p 3000:3000 --name todo todo-app
+curl -s -X POST localhost:3000/api/items -H "content-Type: application/json" -d '{"name": "Buy milk"}'
+curl -s localhost:3000/api/items
+
+#-s option to curl is for silent mode, so progress meter and error messages are hidden, while response data is
+#still outputed.
+
+#Now we will do what changes to update the app, so remove the container and start a new one from the same image.
+#use docker rm -f todo to stop and remove the container
+
+docker rm -f todo
+docker run -d -p 3000:3000 --name todo todo-app
+curl -s localhost:3000/api/items
+
+#the new container is empty because the image used to start the container did not contain the original one's
+#todo entries
+
+#An image is read-only. When a container starts, Docker gives it a thin writable layer on top of the image;
+#this layer houses any file the container creates or changes, which includes todo.db. The writable layer
+#is owned by the single container and docker rm deletes the container along with its writable layer.
+
+#permanent data retention would require housing the data somewhere outside the writable layer. Docker achieves 
+#this with a mount: attaching storage from outside the container to a path inside it, and reads and writes to 
+#the path go  to the storage instead.
+
+#Docker has two types of mounts for this: a volume and a bind mount. You will use one at a time at the same path
+
+#keeping data in a named volume
+
+#A named volume is storage created and managed by Docker for you. You reference it by name; this storage 
+#exists independently from any container
+
+#remove previous container and start a new one with -v todo-data:/etc/todos. The pre-colon text is the volume
+#name; the text right of the colon is where it appears inside the container. If todo-data is not created already, then
+#docker will create it.
+
+docker rm -f todo
+docker run -d -p 3000:3000 --name todo -v todo-data:/etc/todos todo-app
+curl -s -X POST localhost:300/api/items -H "Content-Type: application/json" -d '{"name": "Buy milk"}'
+curl -s -X POST localhost:3000/api/items -H "Content-Type: application/json" -d '{"name": "walk the dog"}'
+
+#try the same test - remove container and start a new one with the volume attached
+
+docker rm -f todo
+docker run -d -p 3000:3000 --name todo -v todo-data:/etc/todos todo-app
+curl -s localhost:3000/api/items
+
+#both todos survived with the same ids. The todo.db was never in the original container that was deleted, 
+#rather, in the volume.
+
+#volumes are container objects, like containers and images, with their own commands. List your volumes and
+#inspect this one:
+
+docker volume ls
+docker volume inspect todo-data
+docker volume rm todo-data
+
+#Mount point is where docker volumes live inside docker's own storage area. In Docker Desktop, the path is 
+#inside Docker's linuxVM, not the mac or windows filesystem. Docker manages it; you work with the data through
+#containers, not by editing that directory.
+
+#docker volume rm will deliberately fail. Docker doesnt remove volumes used by containers; also the container 
+#using the volume is named. Volumes outlive the containers that use them, therefore, remaining on disk until 
+#explicitly removed. 
+
+#the -v flag may be replaced with --mount; it does the same thing but spells each part out as a key-value pair.
+
+-v todo-data:/etc/todos
+--mount type=volume,src=todo-data,dst=/etc/todos 
+
+#replace the container one more time with --mount:
+
+docker rm -f todo
+docker run -d -p 3000:3000 --name todo --mount type=volume,src=todo-data,dst=/etc/todos todo-app
+curl -s localhost:300/api/items
+
+#-v shorter to read. Docker documentation generally prefers --mount, because it is more explicit and supports every
+#option, some of which -v can't express. 
+
+#sharing directories with a bind mount
+
+#volumes keep data safe, but can't easily see it - lives in Docker storage area. Sometimes, we want the file on our
+#disk, and our editor or a backup tool, or a database browser to be able to reach it.
+
+#bind mounts attach directory from your machine at a path inside the container. Same directory, but seen from
+#different places: whatever the container writes there appears on your disk, and what is placed there appears
+#inside the container.
+
+#Replace container, create data directory in current dir, and bind mount it at /etc/todos. Using -v, path that
+#starts with '/' is one on your machine; a plain name, like todo-data, is a volume. $(pwd) expands to
+#the full path of your current directory. 
+
+docker rm -f todo
+mkdir data
+docker run -d -p 3000:3000 --name todo -v "$(pwd)/data:/etc/todos" todo-app
+ls data
+curl -s -X POST localhost:3000/api/items -H "Content-Type: application/json" -d '{"name": "buy milk"}'
+
+#todo.db is an ordinary file in data dir on your machine. The ap created it at startup, and all todos created 
+#are added to it. This is a fresh, empty database: the to-dos in the todo-data volume are still there, but 
+#this container isn't using the volume.
+
+Create the directory before you mount it. If it doesn’t exist, -v creates it for you, but on Linux with Docker 
+Engine that directory is owned by root, which makes it awkward to edit or delete. (--mount refuses to start 
+the container instead.)
+
+#you can also write a file into data and look for it from inside the running container
+
+echo 'Backup todo.db before upgrading' > data/notes.txt
+docker exec todo ls /etc/todos
+docker exec todo cat /etc/todos/notes.txt
+
+#no copying happens, the cotn ainer sees the changes in real-time when you do  them, because it is looking 
+#at the same directory. bind mount is the tool for source code and configuration you're editing. 
+
+#removing container doesnt affect file, which remains on your disk
+
+docker rm -f todo
+ls data
+
+#make mounts read-only
+
+#The container can change or delete anything in a bind-mounted directory, becuase it is your directory. When 
+#containers only need to read files, like configurations, add :ro to the end of the mount to make it read-only
+
+docker run -d -p 3000:3000 --name todo -v "$(pwd)/data:/etc/todos:ro" todo-app
+curl -s localhost:3000/api/items
+curl -s -X POST localhost:3000/api/items -H "Content-Type: application/json" -d '{"name": "call the vet"}'
+docker logs todo
+docker exec todo touch /etc/todos/test.txt
+
+#Error is the point, the app can view existing todo db, but sqlite not allowed to write to it, and even touch
+#command running as root inside the container can't create a file. Can't change read-only mount
+#from inside container, even if running as root.
+
+#databases should not be mounted as :ro, only use this for files the container should consume but never 
+#change: a config file, certificates, or source code that a container only serves. :ro works the same way on a 
+#volume.
+
+#choosing between volumes and bind mounts
+
+		 	Named volume		 	Bind mount
+Where the data lives 	Docker’s storage area, by name 	|A directory you choose on your machine
+Who manages it 	Docker: docker volume ls, inspect, rm 	|You: your file manager, editor, and backups
+Starts out 	Empty, or seeded from the image’s files at that path |With whatever is already in your directory
+Depends on your machine No: same name, same behavior anywhere Docker runs |Yes: the path has to exist on that machine
+Reach for it for Data the app owns: databases, uploads, caches you want to keep |Files you edit on the host: source
+ code, config
+
+#Use volumes for data owned by the app, and use bind mounts if you own the files and want to edit them on your
+#machine. Add :ro to either when the container should only read
+
+#todo app database belongs in volume. Bind mount used was useful for seeing todo.db, but beteer practise is just
+#to use volume for the app's database todo.db.  bind mount your source code so your container picks up edits
+
+emove the container, the volume, and the data directory. A volume is never removed with its container, so it 
+needs its own docker volume rm, which works now that nothing is using it:
+
+docker volume rm todo-data
+rm -rf data
+docker volume ls
+
+Don’t reach for docker volume prune to tidy up unless you mean it: it removes every volume that no container 
+is using, including ones you meant to keep.
