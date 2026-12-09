@@ -17,3 +17,7 @@ https://docs.docker.com/learn/content/keep-data-with-volumes-and-bind-mounts/?pa
 ##Lesson 4 resources
 
 https://docs.docker.com/learn/content/run-a-multi-container-app-with-compose/?path=get-started-with-docker-containers
+
+#Lesson 5 resources
+
+https://docs.docker.com/learn/content/write-your-first-dockerfile/?path=build-and-share-your-own-images
