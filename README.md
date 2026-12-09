@@ -1,8 +1,19 @@
 #Resources
-##Lesson 1 resources 
+
+##Lesson 1 resources
+ 
 https://docs.docker.com/learn/content/what-is-a-container/?path=get-started-with-docker-containers 
+
 ##Lesson 2 resources 
+
 https://docs.docker.com/learn/content/run-your-first-container/?path=get-started-with-docker-containers 
+
 https://docs.docker.com/get-docker/engine/ 
+
 ##Lesson 3 resources 
+
 https://docs.docker.com/learn/content/keep-data-with-volumes-and-bind-mounts/?path=get-started-with-docker-containers
+
+##Lesson 4 resources
+
+https://docs.docker.com/learn/content/run-a-multi-container-app-with-compose/?path=get-started-with-docker-containers
