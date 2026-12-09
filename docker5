@@ -1,0 +1,156 @@
+#dockerfiles
+
+#after building an app and running it, when attempting to run it on another machine, you would need to have 
+#the correct node version (npm ci), and hope the native sqlite module compiles, then start the server. 
+#Different teammates follow instructions in different orders, and some get them wrong.
+
+#A dcokerfile will turn that list into a file the computer follows the same way every time. Docker will read 
+#this and produce an image: your app, dependencies for it, and the runtime it needs, all together.
+#Anyone with docker can run this image and get what you built
+
+#The dockerfile is a plaintext text file named Dockerfile with no extension. Each line starts with an instruction
+#in capitals, followed by its arguments. Docker runs instructiosn from top to bottom and the result is the image
+
+#Most dockerfiles follow the same three steps
+- start from a base image that already has your language's runtime
+- copy in your app and install dependencies
+- describe how it runs: ports used for listening and command to start it
+
+FROM 	Picks the base image to build on top of. Every Dockerfile starts with one.
+WORKDIR 	Sets the directory inside the image that later instructions work in. Creates it if it’s missing.
+COPY 	Copies files from your project into the image.
+RUN 	Runs a command during the build, such as installing packages. Its results are saved in the image.
+EXPOSE 	Records which port the app listens on. It’s documentation; it doesn’t publish the port.
+CMD 	Sets the default command a container runs when it starts from the image. 
+
+#Run ahppens only during build phase, while CMD happens each time the container starts
+
+#get the app if not already present
+
+git clone https://github.com/docker/getting-started-todo-app
+cd getting-started-todo-app
+
+#backend/ is the api server - is an express app in backend/src; dependencies listed in backend/package.json and
+#pinned in backend/package-lock.json to-dos kept in sqlite database
+
+#clinet/ is a react frontend.
+
+#Dockerfile is the repo's own Dockerfile
+
+#.dockerignore lists files that Docker should leave out of the build 
+
+#we will replace the repo's Dockerfile. Can bring back original dockerfile with git restore Dockerfile
+
+#write a Dockerfile
+
+#open Dockerfile and delete everything inside it so that it is empty
+
+FROM node:22
+
+#starts from an image with node.js installed from dockerhub (comes with node, npm, and the compilers some npm
+#packages need to build native code, which is what lets sqlite3 install cleanly
+
+#choose directory isnide image where app will live
+WORKDIR /usr/local/app
+#relative paths after this are all after this workdir path inside the image
+
+#copy backend inside that directory
+COPY backend ./
+
+#the first arg is a path in your project. The second path is in the image, and ./ means the working directory. Now
+#the image has /usr/local/app/package.json, /usr/local/app/src/, and the rest of backend/
+
+#install dependedncies with 
+RUN npm ci
+
+#this runs inside image during the build. npm ci installs the exact version in package-lock.json, so every 
+#build gets the same package
+
+#descriptive characteristics of the app running
+
+EXPOSE 3000
+CMD ["node", "src/index.js"]
+
+#app is listening on port 3000, so EXPOSE records that. CMD is the command run by the container when it starts
+#Write in bracketed form, termed exec form. Docker runs node directly, without a shell in between, so the app 
+#receives stop signals and shuts down cleanly.
+
+#build the image
+#build from project's root directory
+
+docker build -t todo-app .
+docker image ls todo-app
+
+#first build takes a minute because of npm ci. If you have never pulled node:22, Docker downloads it first, 
+#adding more time
+
+#REad output from the [1/4] line onwards. Each of four build steps is numbered. EXPOSE and CMD have no number, 
+#because they don't produce files, only settings recorded in the image. Your timings and IDs will differ
+
+#-t todo-app tags the image with a name, so you can refer to it as todo-app instead of by its id. 
+#Docker adds the tag latest when you don't give one, which is why the image is todo-app:latest
+
+#The dot '.' at the end is the build context
+
+#Docker doesnt read your files directly, instead build runs in a component called the builder, and docker 
+#build sends it a copy of a directory, the build context. The . means the current directory. Copy can only 
+#reach files inside the context, which is why COPY backend ./ works and COPY ../secret ./ wouldn't.
+
+#Everything in the context gets sent, whether Dockerfile uses it or not. Builds filled with output, logs, or a 
+#local node_modules folder makes every build slower; also, carelessly storing env in the build context is one copy
+#away from ending up in the image
+
+#.dockerignore files in the context's root keeps files out. Works like .gitignore. This repo's .gitignore
+#has a single line: 
+node_modules
+
+#The build output only has a couple hundred kilobytes of context because its is only the source code without
+#node_modules. A local node_modules stays on your machine, and npm ci installs a clean set inside
+#the image instead. If rebuild, then docker sends only what changed, so later builds show even less
+
+#plain names match only at the root, so ./node_modules would be excluded by the policy line containing 
+#node_modules, but ./backend/node_modules would not be ignored. This rule is true even if npm install is ran 
+#inside backend/; the builder would still receive the folder. Use **/node_modules to match it at any depth.
+
+#run it and call api
+
+#start a container from the image; publish app's port to the same port on your machine:
+
+docker run -d --name todo -p 3000:3000 todo-app 
+docker logs todo
+
+#api calls and web browser method to add todo entries
+
+curl http://localhost:3000/api/greeting
+
+curl -X POST htpp://localhost:3000/api/items -H "Content-Type: application/json" -d '{"name": "write dockerfile"}'
+curl http://localhost:3000/api/items
+
+#code, dependencies and node are all inside the image, no need to instal on your machine
+
+CMD is only a default. Anything you type after the image name in docker run replaces it. Ask the image which 
+Node.js it has, instead of starting the server:
+
+docker run -d --rm todo-app node --version
+
+docker image inspect --format '{{json .Config.Entrypoint}} {{json .Config.Cmd}}' todo-app
+
+--rm removes the container as soon as it exits. The second command shows the two settings that together decide 
+what a container runs:
+
+
+    ENTRYPOINT is the executable that always runs. Your Dockerfile didn’t set one; it came from node:22, whose 
+    docker-entrypoint.sh does a little setup and then runs whatever it’s given. CMD is the arguments handed to 
+    the entrypoint, and the part docker run replaces. Your CMD is node src/index.js.
+
+Use CMD for the normal way to start your app, as you did here. Reach for ENTRYPOINT when the image is a 
+wrapper around one program, such as a CLI tool, so that docker run my-tool --help passes --help to the tool. 
+You can still replace an entrypoint with docker run --entrypoint.
+
+
+    ENV sets an environment variable in the image, for later build steps and for every container. For example, 
+    ENV NODE_ENV=production tells many Node.js libraries to run in production mode. USER sets which user later 
+    instructions and the container run as. Your image runs as root, the default. The node:22 image includes a 
+    non-root node user, but adding USER node here on its own breaks the app: it fails with EACCES: permission 
+    denied, mkdir '/etc/todos', because only root can create the database directory. The user you switch to 
+    must be able to write wherever the app writes.
