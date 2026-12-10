@@ -1,0 +1,154 @@
+#image layers and the build cache
+
+#changing a single route handler, then rebuilding an image, currently causes a wait period for npm ci to
+#reinstall all dependencies again. Dependencies have not changed; Docker edid the slowest step.
+
+#The reason depends on how the Dockerfile was made. Each instruction in a Dockerfile produces a layer; docker 
+#also reuses a layer from an earlier build only when nothing it depends on has changed. Once you understand 
+#which changes break reuse, you can make a Dockerfile that would be able to rebuild in a second when simple 
+#everyday edits are performed
+
+#We will build an image for a todo app, observe its layers, watch one source edit rerun npm ci, and reorder 
+#the Dockerfile so the same edit skips it.
+
+#repo used same as in lesson 5
+
+#replace Dockerfile in repo with this (same as lesson 5):
+From node:22
+WORKDIR /usr/local/app
+COPY backend ./
+RUN npm ci
+EXPOSE 3000
+CMD ["node", "src/index.js"]
+
+#starts from the offical node.js image, copies whole backend dir in, installs dependencies, and starts the server. 
+#Agin, git restore Dockerfile will return to previous Dockerfile from the cloned repo
+
+#again build with docker build -t todo-app .
+
+#The numbers [1/4] to [4/4] are the four instructions that change the image's filesystem. RUN npm ci takes 
+#most of the time (almost all). If node:22 not present, then build downloads it first.
+#Docker cuts lines to fit the window, so wider windows shows more of each one
+
+#An image is not one big file, but a ordered stack of layers - each layer is a set of filesystem changes: 
+#additions, changes, or deletions. Each Dockerfile instruction that changes files produces one layer, and once 
+#created, the layer doesn't change.
+
+#dcker image history lists an image's layers, newest first ordering. The --format in the following command 
+#  keeps only two columns: instruction that made the layer, and the layer's size
+
+docker image history --format 'table {{.CreatedBy}}\t{{.Size}}' todo-app
+
+#from bottom up:
+
+
+    The bottom twelve rows are node:22. Your FROM line didn’t copy Node.js into your image. It started your 
+    image on top of the Node.js image’s layers, which in turn start from a Debian base. The top five rows are 
+    your Dockerfile, one row per instruction. RUN npm ci is the big one, at 202MB of node_modules. COPY 
+    backend ./ is only 332kB. EXPOSE and CMD are 0B. They set metadata, such as the default command, and don’t 
+    change any files.
+
+#without using --format, you would also have an IMAGE column, where all rows except the top one says <missing>.
+#That isnt an error: only the top row is a whole image with its own ID, and the rows below it are layers
+
+#layers are shared between images
+
+#Each layer is tored by a digest of its contents, so two identical layers are the same layer, and only stored 
+#once. Images built FROM node::2 reuse the exact layers that node:22 has, rather than a copy of them
+
+#Pull node::22 so it has a name to isnpect. Its layers are already present from the build, so no new downloads.
+#List each layer's digest. The slice . 7 19 in the format keeps 12 characters of each digest, after sha256: prefix 
+
+docker pull node:22
+
+docker image inspect --format '{{range .RootFS.Layers}}{{println (slice . 7 19)}}{{end}}' node:22
+docker image inspect --format '{{range .ROOTFS.Layers}}{{println (slice . 7 19)}}{{end}}' todo-app
+
+##the first eight layers are identical: those are the node:22 layers, shared. todo-app adds three of its own 
+##on top, for WORKDIR, COPY, and RUN npm ci. Ten images built on node:22 store its 1.2GB once, and pulling another
+#one downloads only the layers you don't have yet.
+
+#Containers each add a single writable layer
+
+#image layers are read-only, so running-containers write on a thin writable layer on top of the image's layers 
+#and presents the whole stack as one filesystem. Reads fall through to the highest layer that has the file. 
+#Writes, including changes to files that came from the image, land in the writable layer. 
+
+#start a container from the image and see it. docker diff lists what the cotnainer has changed to its image, exactly
+#whats in the writable layer
+
+docker run -d --name todo -p 3000:3000 todo-app
+
+docker diff todo
+docker ps -s --filter name=todo --format 'table {{.Names}}\t{{.Image}}\t{{.Size}}'
+docker rm -f todo
+
+#on start, app created its SQLite database at /etc/todos/todo.db (A for added, C for changed). The file lives 
+#only in the container's writable layer: 20.5kb on top of a 1.42GB image that every container from todo-app
+#shares. Removing the container deletes its writable layer and the database with it, while the image stays
+#exactly as it was.
+
+#Because the layers never change, Docker is able to keep the results of each step in its build cache and reuse
+#it the next time. Build again without changing anything
+
+docker build -t todo-app .
+
+#All the steps are cached, and the build finishes almost instantly. Make the change from the start of this 
+#guide. Open backend/src/routes/getGreeting.js and its greeting:
+
+- const GREETING = 'Hello world!';
++ const GREETING = 'Hello from my own image!';
+
+#COPY backend ./ ran again because one of its files changed. But RUN npm ci ran again too, for almost 40 seconds,
+#even though package.json and package-lock.json did not change.
+
+#build cache rule
+
+
+    A step reruns when the step itself or its inputs change. For COPY, the inputs are the files it copies: 
+    Docker checksums their contents and metadata such as permissions. For RUN, the input is the command text. 
+    Once a step reruns, every step after it reruns too. Each layer is built on top of the one before it. A new 
+    COPY layer means npm ci is running on a different filesystem, so its cached result no longer applies.
+
+
+COPY backend ./ copies your source code and your dependency list in one step, so every source edit invalidates 
+it, and npm ci goes with it
+
+#to fix the issue, split copy. One copy only for the files npm ci needs, install, and copy your source code
+#afterwards. 
+
+FROM node:22
+WORKDIR /usr/local/app
+COPY backend/package.json backend/package-lock.json ./
+RUN npm ci
+COPY backend/src ./src
+EXPOSE 3000
+CMD ["node", "src/index.js"]
+
+#after this change, RUN npm ci will only depend on package.json and package-lock.json. Source edits change the 
+#last COPY, which comes after the install. Also, test in backend/spec does not end up in the image at all
+
+#build it so that the changed Dockerfile builds npm ci once more.
+
+docker build -t todo-app .
+
+#prove edit skips install
+
+#edit backend/src/routes/getGreeting.js again:
+- const GREETING = 'Hello from my own image!';
++ const GREETING = 'Hello again from my own image!';
+
+
+docker build -t todo-app .
+
+RUN npm ci is CACHED, and only COPY backend/src ./src ran. The same edit that cost 41 seconds before now 
+builds in a fraction of a second.
+
+A fast build is only safe if the change made it in. Run the new image and ask the API for its greeting
+
+docker run -d --name todo -p 3000:3000 todo-app
+curl http://localhost:3000/api/greeting
+
+The new greeting is there, served from fresh source code on top of the node_modules layer from the earlier build.
+
+

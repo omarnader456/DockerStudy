@@ -21,3 +21,8 @@ https://docs.docker.com/learn/content/run-a-multi-container-app-with-compose/?pa
 #Lesson 5 resources
 
 https://docs.docker.com/learn/content/write-your-first-dockerfile/?path=build-and-share-your-own-images
+
+##Lesson 6 resources
+
+https://docs.docker.com/learn/content/how-image-layers-and-the-build-cache-work/?path=build-and-share-your-own-images
+
