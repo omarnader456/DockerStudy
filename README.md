@@ -26,3 +26,8 @@ https://docs.docker.com/learn/content/write-your-first-dockerfile/?path=build-an
 
 https://docs.docker.com/learn/content/how-image-layers-and-the-build-cache-work/?path=build-and-share-your-own-images
 
+##Lesson 7 resources
+
+
+https://docs.docker.com/learn/content/shrink-your-image-with-multi-stage-builds/?path=build-and-share-your-own-images
+

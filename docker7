@@ -1,0 +1,186 @@
+#shrinking images with multi-stage builds
+
+#standard dockerfile for node application starts from node:22 base, then copies the code in, runs npm ci . and 
+#sets a start command. The process works but produces an image close to 2GB on disk. It includes a c compiler, 
+#python, git, and hundreds of Debian packages included with the base image; also all the test and development 
+#packages in package.json. The app doesn't use any of them, but they are still pulled onto every server, and
+#scanned for vulnerabilities, every time you deploy.
+
+#The other problem is that the frontend React code has to be compiled into static html, css, and javascript 
+#before the backend can serve it. That would mean shipping the entire frontend tool chain also.
+
+#A multi-stage build would fix both problems. Build in stages that have every tool you need, then start a 
+#fresh, small final stage and copy in only the files that run. The build tools never reach the image you ship.
+
+#We will attempt to breakdown the original Dockerfile into a 3 stage one, build it, and measure the result:
+#the image drops from 1.87 GB to about 400 mb, and it serves the full app instead of just the API.
+
+#Make sure to get the app by cloning its repo from github, same as last couple of lessons
+
+#The Dcoekrfile should be the same as last lesson:
+
+FROM node:22
+WORKDIR /usr/local/app
+COPY backend/package.json backend/package-lock.json ./
+RUN npm ci
+COPY backend/src ./src
+EXPOSE 3000
+CMD ["node", "src/index.js"]
+
+
+#build with a tag that says what it is so that later we can compare
+
+docker build -t todo-app:single-stage .
+
+#first build downloads node:22 base image and installs the backend packages, so it takes a minute or so
+
+#Look for a few things the app never needs - the C compiler and python that come with node:22, and two of the 
+#backend development tools, jest (test runner) and nodemon (restarts server while you code). 
+# docker run --rm starts a throwaway container that runs one command and is removed when it exits
+
+docker run --rm todo-app:single-stage ls -d /usr/bin/gcc /usr/bin/python3 node_modules/jest node_modules/nodemon
+
+#ALL four are there. npm ci installs devDependencies as well as dependencies, and node:22 is a full Debian
+# image with build tools included, because some npm packages compile native code when they install.
+
+now run the app and request its home page:
+
+docker run -d --name todo -p 3000:3000 todo-app:single-stage 
+curl localhost:3000/
+curl localhost:3000/api/greeting
+docker rm -f todo
+
+
+#api answer but no webpage. Backend serves frontend from src/static, and nothing in this Dockerfile builds the
+#React app in client/ to put it there. The built needs vite and a few hundred more npm packages, none of which the 
+#backend needs to run.
+
+#how multi-stage builds work
+
+#Dockerfiles can have more than a single FROM instruction. Each FROM starts a new stage with its own base 
+#image and its own filesystem. Name a stage with AS, and a later stage can copy files out of it with COPY 
+#--from=<name given after AS>
+
+#Only the last stage is the image you tag. The earlier stages exist during the build, and their results stay 
+#in the build cache to speed up the next build, but none of their layers end up in your image unless you copy 
+#something out of them
+
+
+    client-build installs the frontend’s packages, including Vite, and runs npm run build to produce static 
+    files in dist/. backend-build installs the backend’s packages with --omit=dev, so jest, nodemon, and 
+    prettier are never installed. It uses the full node:22 image because some packages, such as sqlite3, may 
+    need build tools while they install. The final stage starts from node:22-slim, a much smaller variant of 
+    the same Node.js image without the compilers and extra packages. It copies in the two build results and 
+    the backend source, and nothing else.
+
+#the multi-stage Dockerfile
+
+FROM node:22 AS client-build
+WORKDIR /usr/local/app
+COPY client/package.json client/package-lock.json ./
+RUN npm ci
+COPY client ./
+RUN npm run build
+
+FROM node:22 AS backend-build
+WORKDIR /usr/local/app
+COPY backend/package.json backend/package-lock.json ./
+RUN npm ci --omit=dev
+
+FROM node:22-slim AS final
+WORKDIR /usr/local/app
+ENV NODE_ENV=production
+COPY --from=backend-build /usr/local/app/node_modules ./node_modules
+COPY backend/package.json ./
+COPY backend/src ./src
+COPY --from=client-build /usr/local/app/dist ./src/static
+EXPOSE 3000
+CMD ["node", "src/index.js"]
+
+FROM node:22 AS client-build. AS names the stage, so later instructions can refer to it. Each build stage 
+copies its package.json and lockfile before its source, so a code change doesn’t rerun npm ci.
+
+COPY --from=backend-build /usr/local/app/node_modules ./node_modules. Without --from, COPY reads from your 
+build context, the files on your machine. With it, COPY reads from another stage’s filesystem. The path is 
+where the file lives in that stage.
+
+COPY --from=client-build /usr/local/app/dist ./src/static. The built frontend lands exactly where the backend 
+looks for static files.
+
+ENV NODE_ENV=production. Many Node.js libraries, Express among them, switch to their production behavior when 
+this is set.
+
+FROM node:22-slim AS final. The last stage is the one that becomes your image, whatever it’s called. Naming it 
+final is optional, but it makes the build output easier to read, and it’s the name the repository’s own 
+Dockerfile uses.
+
+The repository has an .npmrc that sets ignore-scripts=true. This Dockerfile never copies it, so npm runs 
+install scripts as usual, which is what lets sqlite3 set up its native module. The repository’s own Dockerfile 
+copies .npmrc deliberately and compiles sqlite3 in a separate stage instead.
+
+
+#Build the tag with the plain todo-app tag
+
+docker build -t todo-app .
+
+#eah line is labeled with its stage: client-build, backend-build, and final. The two build stages dont depend 
+#on eachother; this allows the buildkit to run both at the same time: RUN npm ci for the client finished while 
+#the backend's install was still going on. The two cached steps are the same as the single-stage build for the 
+#todo-app:single stage image, possessing the same base image and files.
+
+#compare the two images
+
+docker image ls todo-app
+
+#the multi-stage build is a quarter of the size of the single-stage one. Content size is what gets downloaded 
+#when someone pulls the image, compressed: disk usage is what it takes up once unpacked.
+
+# most of the saving comes from the base image node::22-slim, which by itself about 350 MB on disk.
+# The app only adds about 50 MB on top of it; the node:22 base makes up most of the single-stage image, including
+#compilers and debian packages. Not including dev dependencies saves less, but follows the same rule:
+#nothing that only matters while you build or develop.
+
+#run check but against the image where python, c compiler, and jest and nodmonw ere removed
+
+docker run --rm todo-app ls -d /usr/bin/gcc /usr/bin/python3 node_modules/jest node_modules/nodemon
+
+#The four are gone. Each one removed means that there is one less thing to download, and one less thing a 
+#vulnerability scanner reports for code your app never runs
+
+#start a new container from the image
+
+docker run -d --name todo -p 3000:3000 todo-app
+curl localhost:3000/
+docker logs todo
+
+#This time / returns the app's page, built by the client-build stage. Open http://localhost in your browser 
+#and add a to-do to see the whole app working: the React frontend and the API from one container.
+
+#build a stage with --target
+
+#If you want an intermediate stage as its own image: to check what a build step produces, to debug a failing 
+#build, or to run a development or test stage. --target stops the build at the stage you name
+
+docker build --target client-build -t todo-app:client-build .
+docker run --rm todo-app:client build ls dist 
+
+#two things to notice. Every step is CACHED, because full build already ran them. backend-build doesnt appear 
+#at all, and BuildKit only builds the stages the target depends on.
+
+#image is the same size as single-stage one, around 1.85 GB, because it is node:22 plus the frontend toolchain. 
+#This is acceptable for build stage but not for the image that is shipped.
+
+#bring back original Docker file with git restore Dockerfile and view changes with grep '^FROM' Dockerfile
+
+
+    base sets the base image and working directory once, and every other stage starts FROM base. A stage can 
+    build on another stage, not only copy from it. client-dev and backend-dev run the frontend and backend 
+    with live reload. The repository’s compose.yaml builds them with target: for local development. test runs 
+    the backend’s tests during the build. The final stage copies a file from it, so the tests have to pass 
+    before the production image can build. sqlite3-build compiles the sqlite3 native module in a stage of its 
+    own, so the other stages can keep npm’s install scripts turned off.
+
+
+You can build any of them with --target, for example docker build --target test . to run the tests.
+
+
