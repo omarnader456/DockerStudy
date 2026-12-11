@@ -31,3 +31,8 @@ https://docs.docker.com/learn/content/how-image-layers-and-the-build-cache-work/
 
 https://docs.docker.com/learn/content/shrink-your-image-with-multi-stage-builds/?path=build-and-share-your-own-images
 
+##lesson 8 resources
+
+https://docs.docker.com/learn/content/share-your-image-on-docker-hub/?path=build-and-share-your-own-images
+
+

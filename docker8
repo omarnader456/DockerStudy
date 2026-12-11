@@ -1,0 +1,156 @@
+#share image on DockerHub
+
+#your image currently only exists on your machine; teammates that need to try it, CI jobs that need to test 
+#it, and servers that will run it can't reach into your machine's image store. It is possible to export the 
+#image to a file and copy that around, but then every update means another copy, and nobody knows which file
+#is current.
+
+#A registry is the solution to this problem. It is a server that stores images and gives them out by name; now
+#anyone with access runs your app with one command, and an update is just a new push.
+
+#This lesson will push a todo app's image to Docker Hub, under your own account, as version 1.0 and as latest.
+#Next, you will pull it back and run it the way someone else would, and see how the same commands work with
+#other registries.
+
+#make sure you use the todo image from the previouse lessons
+
+#Read an image name
+
+#When running docker push, you don't tell Docker where to send the image. The name of the image decides where
+#docker push sends it: its is made of four parts.
+
+REGISTRY (example: docker.io)
+NAMESPACE (example: mobywhale)
+REPOSITORY (example todo-app)
+TAG (example 1.0)
+
+#Registry is the server that stores the image. If you do not include it, docker assumes you mean Doker Hub docker.io
+#Namespace is the owner of the repository: on Docker Hub, your username or organisation you belong to. You can push
+#to a namespace you have access to.
+#Repository an image and all its version, like todo-app
+#Tag is a version within the repository. Docker assumes the tag latest if left out
+
+#todo-app by itself is a shorthand for docker.io/library/todo-app:latest.
+#library is the namespace Docker Hub reserves for official Docker Hub images; can't be pushed to.
+#The image needs a new name with your namespace in it before it can go anywhere
+
+#Decide who can pull it
+
+#Docker Hub repositories are either private or public
+
+#Public repositories appear in Docker Hub search, and anyone can pull them withput signing in. Private 
+#repositories are hidden from search. Only you, your collaborators, and members of your organization with the 
+#right role can pull them.
+
+#You do not need an existing repository to push an image to. When you push to a repository that does not yet 
+#exist, Docker Hub creates it with your namespace's default privacy setting. To choose visibility and add a 
+#description up front, create it first: sign in to Docker Hub, select My Hub > Repositories > Create 
+#repository, and name it todo-app.
+
+#Sign in
+#pulling public images needs no account, but pushing does: Docker Hub has to know you own the namespace. 
+
+sign in from terminal
+docker login
+#docker sign does sing in through the browser. It prints a one time password and waits while you confirm it
+
+#press enter to sign in and confirm the code. In the terminal, docker prints login succeeded and stores the 
+#credentials, so you only need to sign in once per machine. 
+
+#naming image for my namespace
+
+#give image second name that includes your namespace and a version
+
+docker tag todo-app <your_docker_username>/todo-app:1.0
+
+docker image ls
+
+#the ID column is the same for both images, pointing to the same image. Docker tag doesnt copy anything, and 
+#is the reason it finishes quickly. A tag is a label, and an image can carry as many as you like. 
+
+#Your sizes will differ, depending on how the image was built.
+
+#push it
+
+docker push <docker_username>/todo-app:1.0
+#docker uploads the image a layer at a time; each line is a layer that is named by the start of its content 
+#hash. On Docker Hub, some layers may say Mounted from library/node instead of Pushed: Docker Hub already has 
+#those layers from node base image, so links them instead of storing a second copy.
+
+#Last line is the digest, a hash of the umage's contents. The tag 1.0 now points at that digest in
+#your repository. Open your repository on Docker Hub and select the Tags tab to see it.
+
+If the push fails with requested access to the resource is denied, either you aren’t signed in, or the 
+namespace in the image name isn’t your username or an organization you can push to. Check it for typos: Docker 
+Hub usernames are lowercase.
+
+#people who pull the app todo without app tag will pull latest. Currently latest is not pushed to the repo, so the 
+#command would fail. Tag image again and push it
+
+docker tag omarnader456/todo-app:1.0 omarnader456/todo-app:latest
+docker image ls omarnader456/todo-app
+docker push omarnader456/todo-app:latest
+
+#the push doesn't upload anything because each layer already exists in the repo, so Docker only adds the new
+#tag. Both tags end with the same digest, because they name the same image.
+
+##this is the usual release habit, of pushing each release under its own version tag, and mvoe latest to the 
+##newest one. When you ship 1.1, 1.0 still points at today's image, so anyone who pinned it keeps getting exactly 
+#what they tested. 
+
+latest is only a default name. It isn't updated automatically and doesn't have to be the newest image.
+It's whatever you last pushed under that tag.
+
+#Run it from the registry
+
+#now run the image the way a teammate would, by name from Docker Hub. First, remove the two local tags,
+#so Docker has to ask the registry:
+
+docker image rm omarnader456/todo-app:1.0 omarnader456/todo-app:latest
+
+#the digest is the same as the one from the push, so is an exact match to the imaged pushed. The pull here is 
+#quick because the machine still has the layers under the todo-app name. A machine that has never seen the 
+#image will see each layer downloaded first.
+
+#run it and check
+docker run -d -p 3000:3000 --name todo omarnader456/todo-app:1.0
+curl http://localhosr:3000/api/greeting
+
+When you’re done, remove the container and your local tags:
+
+docker rm -f todo
+docker image rm omarnader456/todo-app:1.0
+
+#pushing to other registries
+
+Docker Hub is the default, not the only choice. GitHub, every major cloud, and self-hosted products such as 
+Harbor and JFrog Artifactory all run registries that speak the same protocol. The commands don’t change. Only 
+the name does, because it now starts with the registry’s hostname:
+
+Docker Hub                 <username>/todo-app:1.0
+GitHub Container Registry  ghcr.io/<owner>/todo-app:1.0
+Amazon ECR                 <account-id>.dkr.ecr.<region>.amazonaws.com/todo-app:1.0
+Azure Container Registry   <registry-name>.azurecr.io/todo-app:1.0
+Google Artifact Registry   <region>-docker.pkg.dev/<project>/<repository>/todo-app:1.0
+
+
+Each registry has its own way to get credentials. You pass its hostname to docker login, then tag and push as 
+before. For GitHub Container Registry:
+
+docker login ghcr.io -u <githubusername>
+docker tag todo-app ghcr.io/<githubusername>/todo-app:1.0
+docker push ghcr.io/<githubusername>/todo-app:1.0
+
+Google Container Registry (gcr.io) is deprecated. On Google Cloud, use Artifact Registry, with names under 
+<region>-docker.pkg.dev.
+
+Anyone who pulls your image also gets everything in it, including its base image: the FROM line in your 
+Dockerfile. When you publish, that choice becomes your users’ problem too, so it’s worth making deliberately.
+
+    Docker Official Images, such as node, python, and nginx, are curated, documented, and regularly updated. 
+    They’re the usual starting point, and node:22 is what the sample app builds on. See Docker Official 
+    Images. Docker Hardened Images are minimal, production-focused images that Docker maintains. They leave 
+    out shells and package managers the app doesn’t need, which means fewer packages that can have 
+    vulnerabilities, and they ship with signed SBOMs and provenance. They’re pulled from dhi.io after a docker 
+    login dhi.io. See Docker Hardened Images.
+
