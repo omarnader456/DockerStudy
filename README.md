@@ -36,3 +36,9 @@ https://docs.docker.com/learn/content/shrink-your-image-with-multi-stage-builds/
 https://docs.docker.com/learn/content/share-your-image-on-docker-hub/?path=build-and-share-your-own-images
 
 
+##lesson 9.1 resources
+
+https://docs.docker.com/dhi/get-started/
+
+
+https://docs.docker.com/learn/content/build-a-trusted-delivery-pipeline/ #Only little part of this for lesson 9.1

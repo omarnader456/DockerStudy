@@ -1,0 +1,149 @@
+#building trusted container delivery pipeline (this lesson is bigger than i thought and requires other suff first
+#I will split lesson9 into multiple parts)
+
+#pushing to myorg/my-app with docker push pushes the image to the repo. However, when someone asks which 
+#commit 1.0 was built from, whether it passed your vulnerability policy, or who pushed it, nothingin the 
+#registry can answer. Anyone with push access could overwrite the tag at any time; a new deployment would pull 
+#the new image without noticing
+
+#A release pipleine fixes this problem by making one place, a GitHub Actions workflow, the only thing to 
+#produce a releasable image. It build the image, records how it was built, checks it against policy, and isgns 
+#it. The signature is tied to the workflow's identity; this means that a cluster can later require "signed by 
+#this workflow, on this branch" and refuse everything else.
+
+#This lesson writes the workflow for myorg/my-app, watch its policy gate stop a vulnerability build before 
+#anything is signed, fix the build, and then verify the signed release from your own machines.
+
+
+#What will be build
+
+#the workflow file, .github/workflows/release.yaml, that runs on every push to main:
+
+1- build image and push it under a commit tag, with an SBOM and max-level provenance attached
+2- analyze with docker scout and list fixable vulnerabilites in the job summary
+3- evaluate policy with docker scout; also fails the job if any policy not met
+4- sign image digest with keyless Cosign, using the workflow's Github OIDC token, and attach a signed SBOM 
+attestation with the same identity
+5- publish the release tag, 1.1, on that same digest
+
+The order is important. A release tag only lands on an image that passed the gat and carries a signature.
+
+#prerequisites:
+Github repo with Github actions enabled. 
+Docker hub repo to push to, and Docker Hub access token with read write access for the workflow to use
+Access to Docker Hardened images, which app's base image comes from. Same Docker account signs to dhi.io
+Cosign and Docker with BuildX installed locally, to check results.
+Optional Github CLI for setting secrets and checking runs from the terminal. The Github web UI works too.
+
+#Start point
+
+App is small express API in ~/my-app, with package.json, package-lock.json, and index.js.
+Built from a docker hardened image in two stages.
+
+FROM dhi.io/node:22-alpine3.23-dev AS builder
+WORKDIR /usr/src/app
+COPY package*.json ./
+RUN npm ci --omit=dev
+COPY . .
+FROM dhi.io/node:22-alpine3.23
+ENV PATH=/app/node_modules/.bin:$PATH
+COPY --from=build --chown=node:node /usr/src/app /app
+WORKDIR /app
+CMD ["node", "index.js"]
+
+#current release, 1.0, was pushed by hand. Ask Cosign whether the release workflow signed it. A keyless 
+#signature is checked against two values: the identity in the signing certificate and the OIDC issuer that 
+#vouched for it. Set both once, so that commands that follow stay readable:
+
+export IDENTITY=https://github.com/m
+
+#Focusing on Docker Hardend images  quickstart
+
+#going from zero to running a Docker Hardened Image (DHI) using a real example. Compare the finished DHI to 
+#standard Docker image to understand the differences. Though the steps use a specific image as an example, 
+#they can be applied to any DHI.
+
+$Use DHI community images from dhi.io. Sign in with your docker account, pull and run an image, and compare it 
+with a Docker Official Image.
+
+#finding an image to use
+
+1- go to hardened images catalog in Docker Hub
+2- Use search to find or filter an image (python, node, etc)
+3- #select repo to view its details
+
+#pull and run the image
+
+# DHI can be pulled and ran like any other Docker image. DHI are designed to be minimal and secure; don't expect
+#all the tools and libraries in a typical image. 
+
+#The following shows that you can run the python DHI and execute a simple python command just like you would any 
+#other Docker image:
+
+1- Open terminal and sign in to the Docker Hardened Images registry using your Docker account credentials
+
+docker login dhi.io
+
+I use login with a read write accesstoken so the command i use it
+
+docker login dhi.io --username <username> --password-stdin < ~/docker_token.txt
+
+2- pull the image
+
+docker pull dhi.io/python:3.13
+
+3- run image to confirm things are working
+
+docker run --rm dhi.io/python:3.13 python -c "print
+
+#runs a python 3.13 container and executes the simple script that prints hello from DHI
+
+#compare with other images
+
+#compare DHI's with other images to see the security improvements and differences. This comparison helps you 
+#understand the value of using hardened images.
+
+#The following command compares Docker Hardened Image for python with non-hardened Docker official image for python
+#from Docker Hub. Look for the ## Overview section in the output for a summary comparison.
+
+docker scout compare dhi.io/python:3.13 \
+--to python:3.13 \
+--platform linux/amd64 \
+--ignore-unchanged
+
+#before that i installed docker scout with
+curl -sSfL https://raw.githubusercontent.com/docker/scout-cli/main/install.sh | sh -s -- -b ~/.docker/cli-plugins
+
+check install with
+docker scout version
+
+#basically the curl command downloads the scout cli installer script using https protocol and pipes it
+#directly to /bin/sh passed with -b ~/.docker/cli-plugins to set the save destination for the docker scout binary
+
+#-s to curl for silent mode (--silent), which hides progress meter and transfer stats -S (--show-error) 
+#overrides -s but only for errors; basically connection and DNS errors will be printed to stderr -f (--fail) 
+#exits with error on HTTP 4xx/5xx instead of writing html error page to stdout; prevent s sh from executing
+#error page
+
+#-L (--location) follows http redirects like 301 and 302
+
+#the path fetches raw shell script from main branch
+
+#sh -s tell sh to read commands from standard input; also remaining arguments are treated as positional parameters
+
+# -- ends sh own parsing; this allows following -b to be given to script instead of parsed by sh
+
+#-b ~/.docker/cli-plugins: Parsed by getopts "b:dh?x" inside main() to override install_dir (which already 
+#defaults to ${DOCKER_HOME}/cli-plugins, where DOCKER_HOME defaults to ~/.docker).
+
+#Docker maintains near-zero CVES in Docker Hardened Images; CVEs (Common Vulnerabilities and Exposures) are 
+#unique, standardized IDs given to publicly known cybersecurity flaws in software, hardware, or firmware. For 
+#DHI select and enterprise subscription, when new CVEs are discovered, the CVEs are remediated within the 
+#industry-leading SLA time frame; SLA stands for service level agreement.
+
+This comparison shows that the Docker Hardened Image:
+
+    Removes vulnerabilities: 1 high, 5 medium, 141 low, and 2 unspecified severity CVEs removed
+    Reduces size: From 412 MB down to 35 MB (91% reduction)
+    Minimizes packages: From 610 packages down to 80 (87% reduction) 
+
