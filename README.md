@@ -42,3 +42,13 @@ https://docs.docker.com/dhi/get-started/
 
 
 https://docs.docker.com/learn/content/build-a-trusted-delivery-pipeline/ #Only little part of this for lesson 9.1
+
+##Lesson 9.2 resources
+
+https://docs.docker.com/learn/content/build-on-a-trusted-foundation/?path=secure-your-software-supply-chain
+
+I added my-app/node_modules (mistake)
+
+I used git restore --staged to unstage everything but keep everything that i did in my working directory
+
+

@@ -1,0 +1,287 @@
+#Build application on a trusted foundation
+
+#Teams image starts with FROM node:22; vulnerability scanners report more than a 150 vulnerabilities in it, 
+#and almost none of them are code you wrote. Vulnerabilities are in the debian packages, compilers, and shell 
+#utilities that came with the base image; your application uses almost none of them. 
+#can't really fix it yourself, can't really determine which ones matter.
+
+#DHI: Docker hardened images are minimal base images that docker builds, patches and signs. Each DHi ships 
+#with SBOMs (SBOM stands for Software Bill of Materials—a formal, machine-readable inventory of all the 
+#components, libraries, dependencies, and metadata that make up a software product. It acts like an ingredient 
+#list or nutrition label for code), build provenance (Build provenance is verifiable, signed metadata that 
+#records where, when, and how a software artifact (like a container image, binary, or package) was built.) ,a 
+#nd scan results you can inspect.
+
+#This lesson will move a small Node.js API from node:22 to a multi-stage build on dhi.io/node, then measure 
+#the result: image size, package count, CVE count, and the attestations (structured metadata records (stored 
+#as in-toto JSON) attached to an image's manifest index that describe what is inside the image and how it was 
+#built. BuildKit generates them at build time so security tools like Docker Scout or policy engines can 
+#inspect and validate an image before it runs.) the new base comes with.
+
+#what to do
+
+1- measure existing node:22 image with Docker Scout 
+2- Rewrite the Dockerfile as two stages: DHI -dev image to 
+install dependencies, and a DHI runtime image to run them
+3- Build and push the new image with an SBOM and provenance attached
+4- Confirm the runtime image has no shell and doesn't run as root
+5- compare the two images, and list the attestations the hardened base ships with.
+
+#starting state
+
+#the app is ~/my-app, a small express API that listens on port 3000:
+
+my-app/
+ -.dockerignore
+ -Dockerfile
+ -index.js
+ -package-lock.json
+ -package.json
+
+index.js file code:
+const express = require("express")
+const app = express();
+app.get("/", (req, res) => {
+  res.jsob({status: "ok" });
+});
+app.listen(3000, () => {
+console.log("listening on port 3000");
+});
+
+package.json file:
+{
+"name": "my-app",
+"version": "1.0.0",
+"main": "index.js",
+"scripts": {
+  "start": "node index.js",
+  "dev": "nodemon index.js"
+},
+"dependencies": {
+  "express": "^4.19.2"
+},
+"devDependencies": {
+  "nodemon" "^3.1.9"
+}
+}
+
+#package-lock.json was generated when Express 4.19.2 was current, and it still pins Express and everything
+#beneath it to the version resolved that day. To recreate this state in an empty project, run npm install 
+#express@4.19.2. The new build uses npm ci, which installs exactly what the lockfile records and fails if it is
+#missing. 
+
+.dockerignore keeps your local node_modules out of the build context, so COPY . . can't overwrite the dependencies
+the build installed:
+
+node_modules
+npm-debug.log
+
+
+#Current Dockerfile: single stage on Docker Official Image:
+
+FROM node:22
+WORKDIR /usr/src/app
+COPY package*.json ./
+RUN npm install
+COPY . .
+CMD ["node", "index.js"]
+
+The image built from it is myorg/my-app:1.0
+
+docker build -t omarnader456/my-app:1.0 .
+
+#measure whay you have
+
+#measure current image, so you have baseline. docker scout quickview summarizes an image's vulnerabilities and 
+#the base image they came from
+
+docker scout quickview omarnader456/my-app:1.0
+
+#almost all findings in base image row. Debian, its package manager, a compiler toolchain, git, curl, and a shell
+#all ship in node:22 because some images built on it need them. Findings not in base come from
+#npm dependencies, and one in production dependencies stay your to fix whichever base yo choose.
+
+#scout also evaluates an image against its default policies. Running as root and missing supply chain attestations
+#are two of the failures; you fix both in this guide.
+
+#npm install also installed nodemon, a development dependency, into the image that runs in production
+
+#Sign in to the DHI registry
+
+#docker hardened images are serviced from dhi.io, need to sign in with docker id and passsword, or access token
+
+docker login dhi.io --username <uname>  --password-stdin <  ~/docker_token.txt
+
+#pick two variants
+
+#all DHI language images come in two variants, and a multi-stage build uses both:
+
+
+    The -dev variant, for example dhi.io/node:22-alpine3.23-dev, has a shell, a package manager (apk here, 
+    since it’s Alpine-based), and a root user. Use it in build stages, where you install dependencies. The 
+    runtime variant, dhi.io/node:22-alpine3.23, has only what Node.js needs to run. It has no shell, no 
+    package manager, and runs as a non-root user by default. Use it for the final stage, the one you ship.
+
+
+#runtime variants differ from what you're used to in two ways that affect your Dockerfile; check them before you
+#write it:
+
+docker pull dhi.io/node:22-alpine3.23
+docker image inspect dhi.io/node:22-alpine3.23\
+  --format 'entrypoint={{json .Config.Entrypoint}} cmd={{json .Config.Cmd}} user={{.Config.User}}' 
+
+#no entrypoint, and the default command is a bare node, so your CMD needs to name both node and the script
+#CMD ["index.js"] on its own would try to run index.js as a program, and the container wouldn't start. 
+#The user is UID 1000, named node inside the image, not root. The files your app reads must belong to that
+#user, and your app can't bind to a port below 1024 in kubernetes or on Docker Engine older than 20.10. Port 3000
+#is fine. 
+
+#rewrite Dockerfile
+
+FROM dhi.io/node:22-alpine3.23-dev AS builder
+WORKDIR /usr/src/app
+COPY package*.json ./
+RUN npm ci --omit=dev
+COPY . .
+
+FROM dhi.io/node:22-alpine3.23
+ENV PATH=/app/node_modules/.bin:$PATH
+COPY --from=builder --chown=node:node /usr/src/app /app
+WORKDIR /app
+CMD ["node", "index.js"]
+
+Two FROM lines. The builder stage needs npm, which only the -dev variant has. Nothing from that stage ships 
+except what the final stage copies out of it, so its shell, package manager, and root user stay behind.
+
+
+npm ci --omit=dev. Installs exactly the versions in package-lock.json, and leaves out nodemon and any other 
+development dependency.
+
+
+COPY --from=builder --chown=node:node. Moves the app and its node_modules into the runtime image, owned by the 
+user the image runs as.
+The --from sets the build context to be that of builder stage (not files on my machine
+--chown=node:node sets the user and group both to node (ownership) of the copied files inside the destination image
+This avoids runinng a seperate RUN chown -R node:node /app layer, as this would duplicate the files and bloat the 
+image size
+
+ENV PATH. Puts any executables your dependencies install on the path, since there’s no npx in the runtime 
+image.
+
+
+CMD ["node", "index.js"]. The runtime image has no entrypoint, so the command names the node binary as well as 
+the script.
+
+#Run instructions works only in the builder stage. The runtime image ahs no shell to run them, so any setup your app
+#needs, like compiling native modules or generating files, must ahppen in the builder and be copied across.
+
+#build and push new image
+#build with sbom and maximum detail provenance, and push to org/my-app:1.1
+docker buildx build --sbom=true --provenance=mode=max --push -t org/my-app:1.1 .
+
+#make sure you have the package-lock.json file or else npm ci would give you an error and the build would fail
+#npm ci makes builds reproducible and fails without package-lock.json
+
+#we can generate the package-lock file with a temporary node container
+
+#create this container in the project directory that runs a command and deletes itself afterwards.
+
+docker run --rm -it -v $(pwd):/app -w /app node:22-alpine npm install
+
+#--rm removes the container when finished
+#-v $(pwd):/app mounts your current project directory into the container
+#-w /app sets the working directory
+#node:22-alpine runs node image
+#npm install installs the dependencies and creates package-lock.json
+
+#check it worked by using ls command
+#should find package-lock.json in working directory
+
+#The two attestation flags are not decorations. When building on a dhi, docker scout reads your image's 
+#provenance to work out which hardened image it was built from, then applies the VEX statements Docker 
+#publishes for that base. Without --provenance=mode=max and --sbom=true, scout can't trace the base, and 
+#reports cves in it that docker has already assessed as not exploitable. Pushing matters for the same reason: 
+#the attestations travel with the image in the registry, which is where scout reads them. 
+
+#confirm the runtime image is locked down
+
+#run new image and make a rquest to it
+docker run -d --name my-app -p 3000:3000 <org>/my-app:1.1
+
+curl http://localhost:3000/
+
+#behavior is the same as was observed when running from node:22 image. 
+#next, test what an attacker who got code execution inside the container would try first, opening a shell:
+
+docker exec -t my-app sh
+docker image inspect omarnader456/my-app:1.1 --format 'user={{.Config.User}}' 
+
+#You will receive command failure. There is no sh, bash, apk, or npm in the image, so there is nothing to drop 
+#into and nothing to install tools with. The process runs as UID 1000 (node), so it can't write to system 
+#paths even if something goes wrong.
+
+#This changes how you debug. Instead of docker exec, use docker debug, which attaches a temporary toolbox 
+#container without changing the image, or run the -dev variant on your own machine when you need a shell.
+
+#compare old and new images
+
+#docker scout compare analyzes two images side by side. Also, registry:// prefix instructs scout to read 1.1 
+#from Docker Hub, where its attestations are, rather than from your local image store:
+
+docker scout compare registry://omarnader456/my-app:1.1 --to omarnader456/my-app:1.0 --ignore-unchanged
+
+#full output continues with environment, label, policy, package-by-package, and cve-by-cve detail. The ## 
+#Overview section at the top is the summary. Your numbers will differ, because CVEs are diclosed and images 
+#are rebuilt every day, but the shape holds:
+
+-size drops by about 90%. Most of node:22 was operating system the app never used 
+- packages drop from hundreds to under a hundred. That's what the scanner has to match against, and what an attacker
+ has to work with.
+- vulnerabilities drop to the ones your own dependencies bring; the rest are npm packages, such as path-to-regexp
+ and body-parser, that Express 4.19.2 pulls in. They are in node_modules, and a different base can't remove them. 
+
+docker scout quickview registry://myorg/my-app:1.1 gives you the vulnerability summary for one image if you 
+only need that.
+
+#seeing what hardened base ships with
+
+#smaller image is easier to trust, but hardened base also comes with evidence you can check: who built it, how, and
+#what is in it. List the attestations attached to the base image:
+
+docker scout attest list registry://dhi.io/node:22-alpine3.23
+
+#scout prints a details table under each attestation; they're left out here. Each https:// line is a 
+#predictable type, which names the kind of statement as attestation makes. The exact set varies by image variant
+#and over time, but you'll find:
+
+SBOMs in CycloneDX, SPDX, and Scout's own format: every package in the image and its version. Provenance, 
+including a SLSA statement: the source repository and commit the image was built from, and how it was built. 
+DHIs are built to SLSA Build Level 3. SLSA stands for supply-chain levels for software artifacts, a security 
+framework maintained under the open source security foundation that protects software from tampering and 
+verify how artifacts were built. SLSA organizes controls into incremental levels of assurance (from unverified 
+baselines up to hardened, tamper-resistant builds):
+level 1: automatically generated build provenance documenting how the artifcat was produced.
+level 2: uses a hosted build platform and signs the provenance so consumers can verify authenticity and detect 
+changes
+level 3+: adds stronger platform isolation, hardened build controls, and non-falsifiable provenance to resist 
+sophisticated attacks.
+Source and changelog: where the image definiton lives, and what changed between builds.
+Scan results: vulnerabilities, secrets, and virus scans, and a record of the tests the image passed.
+
+#some variants also ship a VEX attestation: Docker's statements about CVEs that are present in a package but not 
+#exploitable in that image. 
+
+#Docker signs all of these, so you can verify them against Docker's public key instead of taking the 
+#registry's word for them
+
+To check a signature yourself, add --verify when you fetch one attestation, for example docker scout attest 
+get registry://dhi.io/node:22-alpine3.23 --predicate-type https://slsa.dev/provenance/v1 --verify. Scout 
+checks it against Docker’s DHI key and prints the equivalent cosign verify command.
+
+#compare your image
+docker scout attest list registry://org/my-app:1.1
+
+#The image carries two attestations BuildKit generated during the build: SLSA provenance and an SPDX SBOM.
+#Nobody has signed them. They describe your image, but nothing yet proves that they, or the image, came from you. 
+
+
