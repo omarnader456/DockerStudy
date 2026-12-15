@@ -1,0 +1,150 @@
+#find and fix vulnerabilities before you ship
+
+#version 1.0 of the api is ready; however, what are the vuknerabilities in this software. A scanner is run and 
+#reports 25 vulnerabilities, across packages you never chose directly. Some are high-severity. Some have no 
+#fix. About half are in the base image, and the rest are buried in your dependency tree.
+
+Twenty-five findings is not twenty-five tasks. The skill is sorting them: which ones you can fix today, which ones
+you fix by changing something other than your code, and which ones you can't do anything about yet.
+This lesson uses Docker Scout cli to do that sorting on a real-shaped image, fix what's actionable, and then
+prove the new image is better than the old one rather than assuming it.
+
+step1
+get overview with docker scout quickview
+step 2
+narrow the list with docker scout cves. Assess how much of the risk comes from the base image versus what you added,
+and filter until only the findings you can act on remain
+step3
+check base image with docker scout recommendations
+step 4 
+fix dependencies and refresh the base, then rebuild
+step 5
+prove it with docker scout compare
+
+#use express app made from last time
+
+#build and push version 1.0 with an SBOM and maximum-mode provenance
+
+docker buildx build --sbom=true --provenance=mode=max --push -t org/my-app:1.0 .
+
+#attestations flag matters for scanning, not only for provenance. Scout reads the provenance attestation to 
+#identify the DHI base image and apply the VEX statements Docker publishes for it. Without max-mode provenance, scout
+#can't trace the base and reports CVEs that Docker has already assessed as not affecting the image. That is noise
+#you would have to sort through by hand.
+
+docker scout quickview org/my-app:1.0
+
+#quickview summarizes image's vulnerabilities by severity and checks image against docker scout's default policies
+
+#target row counts the whole image's findings by severity: critical, high, medium, and low. 
+#Base image row names dhi.io/node:22-alpine3.23, which scout read from the provenance attestation, but it doesn't 
+#count the base image's findings separately. The next command tells us where they come from.
+
+#Below counts, scout evaluates the image against its default policies. 
+
+
+#docker scout cves lists every finding; can be hundreds of lines long on a real image. Start with a 
+#package-level view
+
+docker scout cves --format only packages --only-vuln-packages org/myapp:1.0
+
+#most are npm packages, only ever declared a single package, while express pulls the others.
+#The other two should be nodejs-22 and coreutils-env, and they are apk packages from base image.
+#So there should be about 12 total cves from the packages you added, and 13 cves from the base image
+
+#The pckages we added new fixes in our project, and the ones from the base need to be fixed by using a new 
+#base image
+
+#-dev builder isnt included. It has a shell, a package manager, and build tooling; none of which ships, which
+#is why scout doesn't scan it by default. If you want to see it, include --multi-stage in the command
+
+
+    Is there a fix? A finding with no fixed version has nothing to upgrade to. --only-fixed hides those.
+    How severe is it? Critical and high findings come first. --only-severity takes a comma-separated list.
+
+#add --only-package-type npm to keep base image findings out of view, because we will fix those differently
+
+docker scout cves --only-fixed --only-severity critical,high --only-package-type npm org/my-app:1.0
+
+The low and medium npm findings are all fixable too, and they’re in the same dependency tree. The upgrade that 
+clears the four highs will most likely clear them as well. They don’t need triage of their own.
+
+The base image’s findings aren’t yours to patch one package at a time. You don’t install nodejs-22 or 
+coreutils-env; the base image does (handled next).
+
+Findings with no fix, which you’ll meet in the base image, have nothing to upgrade to. Use --only-unfixed to 
+list them. In this image, that’s the three findings in coreutils-env. If one doesn’t affect your application, 
+you can record that with a VEX statement.
+
+#besides severity, severity rating comes from advisory source, and says how bad exploitation would be, not how
+#likely it is. For probability, --epss adds exploit prediction scoring system scores; and --only-cisa-kev keeps only
+#CVEs that CISA lists as known to be exploited.
+
+#to fix base image findings, you should be building on a newer image. docker scout recommendations looks for one.
+#with --only-refresh, it only looks for newer builds of the tag you already use
+
+docker scout recommendations --only-refresh org/my-app:1.0
+
+#for docker hardend images base, scout has no recommendations to make, so check comes back empty. Without 
+#--only-refresh, command looks for other tags; also, --only-update looks only for those. This base would cause 
+#bothoptions to come back empty
+
+#package list is the beteer finding here, because three high findings in nodejs-22 have a fixed version, and 
+#Node.js is part of the base image, so only newer builds off the base can ship it. A tag is a pointer, and 
+#Docker moves 22-alpine3.23 to a new build whenever a patched package lands. Your image was bult from whatever
+#the tag pointed at then, and rebuilding picks up whatever it points aat now.
+
+#A refresh keeps the same Node.js major version and the same Alpine release, so it’s the lowest-risk base 
+#change you can make. Changing to a different tag, for example a newer Node.js major, is a code change with 
+#its own testing.
+
+#fixing dependencies four highs, all of which come from Express dependencies, which you don't depend on 
+#directly. Package.json file has ^4.19.2, which allows newer releases of Express, npm update can move to the 
+#latest 4.x release and resolve its dependencies again:
+
+npm update express
+npm ls path-to-regexp body-parser
+
+#do avoid having to run locally on machine and having to install express and node build an image from builder 
+#stage and ru the commands in temporary containers that run the command then exit and get deleted
+
+docker build --target builder -t app-builder .
+docker run --rm app-builder npm update express
+docker run --rm app-builder npm ls path-to-regexp body-parser 
+
+#both packages now passed every fixed version scout listed. npm update rewrote packages-lock.json, and that's 
+#what the image build uses. package.json did not change, because the new versions were already inside its range.
+
+#whether an update like this is safe is still your call. Express 4.22 is a minor release on the same major line,
+#but read the changelog of what you upgrade and run your test. When the fixed version is outside your range, for
+#example on a new major, npm install <package>@<version> changes the range. When a vulnerable package is a 
+#transitive dependency that its parent hasn't updated yet, npm's overrides field in package.json can force a version.
+
+#rebuild with fresh base
+
+#build version 1.1 --pull makes the builder fetch the current build of every base image the Dockerfile names, instead
+#of reusing a cached one. That picks up the refreshed dhi.io/node:22-alpine3.23 for both stages
+
+docker buildx build --pull --sbom=true --provenance=mode=max --push -t org/my-app:1.1 .
+
+#if dockerfile pins base image by digest instead of tag, --pull won;t change anything: a digest always names the 
+#same build. Refreshing then means updating digest in Dockerfile, which tools like Dependabot and Renovate can do
+# for you through pull requests. Pinning by digest is how you make a build reproducible, and it's covered with build
+#policies
+
+#prove fix
+docker scout compare org/my-app:1.1 --to org/my-app:1.0 --ignore-unchanged 
+
+The full output continues with environment variable, label, config, policy, and package-by-package sections, 
+left out here. The ## Overview section at the top is the summary.
+
+This is the evidence a reviewer wants. Version 1.1 has 7 fewer high, 9 fewer medium, and 9 fewer low findings 
+than 1.0, which leaves none. The package section accounts for every change: thirteen npm packages moved with 
+the lockfile, and nodejs-22, coreutils-env, and ca-certificates-bundle moved with the base image. The one 
+package removed is the old base image’s entry for itself, which the new build’s SBOM no longer lists. No 
+packages were added, so the fix didn’t quietly change what’s in the image.
+
+Even the three coreutils-env findings that --only-unfixed listed are gone: the refreshed base ships a newer 
+build of the package, and Scout reports nothing against it. Scout keeps evaluating images in repositories 
+where you’ve enabled it, so findings update as advisories change. When a fix ships for a future finding, the 
+next refresh of the base picks it up.

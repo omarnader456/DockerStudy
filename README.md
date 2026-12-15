@@ -52,3 +52,6 @@ I added my-app/node_modules (mistake)
 I used git restore --staged to unstage everything but keep everything that i did in my working directory
 
 
+##Lesson 9.3 resources
+
+https://docs.docker.com/learn/content/find-and-fix-vulnerabilities-before-you-ship/?path=secure-your-software-supply-chain
