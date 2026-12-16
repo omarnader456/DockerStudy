@@ -1,0 +1,192 @@
+#document vulnerabilites that dont affect the application
+
+#scout documents high-severity vulnerability in API image: CVE-2024-29415, in npm package ip. Flaw in ip.isPublic()
+,#which can miscalssify some addresses. The app never calls it; and no fixed version to upgrade to.
+
+#VEX (vulnerability Exploitability Exchange) is standard way tow rite the conclusion. A VEX statement says in
+#machine-readable form, "this product not affected by this CVE, and why". Docker scout reads VEX statements and leaves
+#the CVEs they cover out of its results. Need to write VEX statement for ip finding, check it locally, and attach
+#it to the image so it goes wherever the image goes.
+
+#pretty much same as last lesson; but make sure ip dependency added to package.json and that vexctl cmd tool
+#is installed
+
+#need to update lock file
+#your runtime image does not have npm, use the builder image and mount your project directory
+
+docker run --rm \
+  -v "$PWD:/usr/src/app" \
+  -w /usr/src/app \
+  dhi.io/node:22-alpine3.23-dev \
+  npm install
+
+#this reads local package.json
+#updates local package-lock.json
+#install dependencies into your local node_modules
+
+now rebuild image from last lesson
+
+docker build --target builder -t app-builder .
+
+#also need vexctl (i used go for this)
+#if you dont have go then download it with
+sudo apt update && sudo apt install golang-go -y
+
+#now install vexctl with go
+go install github.com/openvex/vexctl@latest
+
+#now add the path to vexctl, wich is in ~/go/bin to path 
+#do this by adding the vexctl to path in ~/.bashrc and running the script with source ~./bashrc
+
+echo 'export PATH="$HOME/go/bin:$PATH"' >> ~/.bashrc
+source ~/.bashrc
+
+#Now we need to build the image with SBOM and maximum-mode provenance, and push it. Both attestations matter 
+#and are used by docker scout to know which base image you used before it can apply them. It reads that from 
+#the provenance attestation, which is why the build used --provenance=mode=max --sbom=true. Without them, 
+#Scout can’t trace the base image, and your scan reports CVEs that Docker has already assessed.
+
+docker buildx build --sbom=true --provenance=mode=max --push -t org/my-app:1.0 .
+
+docker scout cves org/my-app:1.0 
+
+Fixed version : not fixed. Every version of ip is affected. No upgrade that fixes the issue
+Replacing the package is an option, but that is a code change you need to schedule, not a fix you ship today
+
+Base image contributed no findings. Scout traced the base through provenance attestations, and none of its 
+packages has a known vulnerability. The only finisng was in the package we added
+
+#now a vex statement is only as good as the reasoning behind it. Advisory for CVE-2024-29415 says that 
+#ip.isPublic() treats some addresses as publically routable, some loopback addresses. An application using 
+#isPublic to decide whether a user-supplied URL is safe to fetch could be tricked into requesting an internal
+#address.
+
+#checking ip and what it calls
+
+npm ls ip
+
+#again because of restrictions of Dockerfile i will use
+docker run --rm app-builder npm ls ip
+
+grep -rnE "isPublic|isPrivate" --include=*.js --exclude-dir=node_modules 
+#also run grep inside disposable container
+
+#also run in container the following
+grep -n "ip\." index.js
+
+#ip is a direct dependency that nothing else in the tree pulls. App makes one call, ip.address(), no args.
+#In ip 2.0.1, that path lists machine's own network interfaces and skips loopback addresses. Only reaches 
+#isPublic or isPrivate when you pass "public" or "private", and never sees data from a request.
+
+#openvex gives each statement one of four statuses
+
+not_affected: product contains the component, and the vulnerability can't be exploited in it. Only status that 
+makes Docker scout suppress the CVE
+
+affected: can be exploited, statement should say what to do about it
+
+fixed: this version contains a fix
+
+under_investigation: you're aware of it and still assessing. Scout keeeps showing the CVE
+
+#not_affected statment must say why so, using one of five justifications defined by the openvex 
+#specifications. They range from "the vulnerable component isn't present at all" (component_not_present) to "a 
+#mitigation already exists" (inline_mitigations_already_exist). The case here, where the code is present but 
+#never run, is vulnerable_code_not_in_execute_path. 
+
+#You can add a free-text impact statement alongside the justification. Use it. The justification code tells a 
+#scanner which category applies, and the impact statement tells the next person reviewing it what you actually 
+#checked.
+
+#a statement names the image its about. Name the image by its digest, so the statement covers exactly the 
+#build you assessed. Look up the digest of the image you pushed:
+
+docker buildx imagetools inspect org/my-app:1.0 
+
+#The linux/amd64 is the actual image, and unknown/unknown entry holds its SBOM and provenance attestations. The
+#image's digest starts with 0d5930abcc33, the digest scout printed in its Overview.
+
+#keep VEX documents in the repository, next to the code they describe, so a change to them goes through review 
+#like any other change. Create a .vex directory and write the statement into it:
+
+mkdir -p .vex  
+vexctl create 
+--author="security@myorg.example" 
+--product="pkg:docker/myorg/my-app@sha256:0d5930abcc33f33e6a61f740abcfb13f778f8483c5c01b3c3ee601ca62bfe09d" 
+--subcomponents="pkg:npm/ip@2.0.1" --vuln="CVE-2024-29415" --status="not_affected" 
+--justification="vulnerable_code_not_in_execute_path" --impact-statement="my-app calls only ip.address() with 
+no arguments, which never reaches isPublic() or isPrivate(). No request data is passed to the ip package." 
+--file=".vex/CVE-2024-29415.vex.json"
+
+#--author: the one making the claim. OpenVEX requires it. Use address that reaches whoever owns the assessment,
+#not a personal one that leaves when they do.
+
+#--product: what the claim is about, as a package url. An image package url starts with pkg:docker/, and the 
+#repository and version are separated by @. The version here is the image digest. A tag, as in 
+#pkg:docker/org/my-app@1.0, is valid OpenVEX, but Docker Scout 1.26.0 doesn't match it to an image whose SBOM
+#comes from an attestation, like this one.
+
+#--subcomponents: the package inside the image that carries the CVE. Leave it out and the statement covers the CVE
+#wherever it appears int he image, which is broader than you usually mean.
+
+#--vuln, --status, --justification, and --impact-statement: the assessment itself.
+
+#vexctl only prints where it wrote the document. Look at what was written
+
+cat .vex/CVE-2024-29415.vex.json
+
+#A document holds a list of statements. This example just has one statement, and vexctl gebnerated the document @id
+#froma hash of its contents. When assessing another CVE, write another file. Keeping one CVE per file keeps the 
+#review history readable.
+
+#before publishing a statement, confirm scout reads it the way you meant. --vex-location points a local analysis
+#at a file or directory of VEX documents. --vex-author says whose statements statements to accept. 
+#without it, scout accepts only statements written by Docker, and loads yours without applying it:
+
+docker scout cves org/my-app:1.0 --vex-location .vex --vex-author security@org.example
+
+#Finding is gone, and nothing about the image changed. Scout matched your statement to the image (by its digest),
+#the package (pkg:npm/ip@2.0.1), and the CVE, and filtered the CVE out because the status is not_affected. A
+#suppressed CVE isn't listed or counted at all: the overview now shows 0H.
+
+#This check is how scout validates a VEX document. A statement not matching anything fails silently, not 
+#causing an error., and CVE stays in result. If CVE still there, check:
+
+ 
+
+    The author. Loaded 1 VEX document means Scout read the file, not that it applied it. --vex-author must 
+    match the document’s author. It defaults to <.*@docker.com>, so without the flag your statement is 
+    ignored. The image PURL. It must start with pkg:docker/, and the version must follow an @. 
+    pkg:docker/myorg/my-app:1.0 matches nothing, and neither does the tag form, pkg:docker/myorg/my-app@1.0. 
+    Use the digest. The package PURL and version. It must name the version that’s in the image, as Scout 
+    prints it under the package (pkg:npm/ip@2.0.1 above). The status. Only not_affected suppresses.
+
+
+#attaching statement to the image
+
+#.vex directory works for you in the checkout. Anyone else who scans org/my-app:1.0 still sees CVE, because 
+#the statement is not anywhere they can find it. Attach it to the image as an attestation. It is stored in 
+#registry with the image, so anyone who can pull the image can read it, and scout applies it withput being 
+#told where to look. 
+
+#no need to rebuild or push the image again. Attach the document to the image that is already in the registry
+
+docker scout attestation add --file .vex/CVE-2024-29415.vex.json --predicate-type \ 
+https://openvex.dev/ns/v0.2.0 omarnader456/my-app:1.0
+
+#--predicate-type tells consumers how to read the attached document. https://openvex.dev/ns/v0.2.0 is the in-toto
+#type for openvex
+
+#docker scout attestation experimental cli reference. Attestations can't be removed once added.
+#Attaching a new vex document replaces the earlier one for Scout's purposes, but the old attestation stays.
+
+#confirm cve suppressed for everyone
+
+#scan the repo, but this time do not include --vex-location, so scout can only check your image in the registry.
+#Use the registry:// prefix. The image was built locally, so registry;// prefix necessary to stop scout
+#from analyzing the local copy, which doesnt have new attestation. 
+
+docker scout cves registry://org/my-app:1.0
+
+#to see everything attached, run 
+docker scout attest list registry://org/my-app:1.0 
