@@ -1,0 +1,407 @@
+#enforce organization container standards
+
+#team agrred on rule set for container images. Base image must come from DHI, pinned by digest. Nothing ships 
+#with a fixable or high vulnerability. Every image must run as non-root user and records the repository it was 
+#built from. Rules were written down on a wiki page.
+
+#pull request arrives from node:22 in a new service Dockerfile. It builds, the tests pass, and a reviewer 
+#approves it, because nobody reads the wiki page while reviewing a diff. A rule that a person needs to remember
+#is a rule that gets skipped.
+
+#this lesson runs the rules into checks that run at two points:
+
+#before build: a buildx policy checks every build input: base images, downloads, and Git sources. A Dockerfile that
+#breaks the rules never starts building.
+
+#After build, Docker scout policies: checks the image you produced. The packages, vulnerabilities, 
+#attestations, and configuration. An image that breaks the rules fails the check, and --exit-code turns that 
+#failure into something a pipeline can act on
+
+#build policy sees what goes into the build; this allows it to reject an instruction before a single instruction
+#runs, but it can;t see a vulnerable npm package that npm ci installs.
+#Scout sees what came out, so it catches that package, but only after you've spent the build
+
+#todo
+-write build policy that only allows base images from dhi.io, pinned by digest,a dn see it refuse current 
+dockerfile
+
+-debug denial, pin the digests, and build successfully
+
+-write unit tests for the policy
+
+-evaluate built image with docker scout built-in policies, tuned to your standards
+
+-add custom scout policy, see image fail it, and pass
+
+#same my-app directory as last lessons
+
+#check buildx version supports build policies
+
+docker buildx version
+
+#buildx looks for Dockerfile.rego next to dockerfile and loads it automatically on every build, no need fo 
+#flag. Rego file named after dockerfile is a build policy
+
+#create Dockerfile.rego in ~/my-app
+
+default allow := false
+
+# dockerfile itself included in build context
+allow if input.local
+
+#docker's own build tooling: the dockerfile frontend named by 
+# "# syntax=", and the SBOM scanner that --sbom=true runs
+allow if {
+  input.image.fullRepo in {
+    "docker.io/docker/dockerfile",
+    "docker.io/docker/buildkit-syft-scanner",
+  }
+}
+
+
+#base images: DHI, pinned by digest
+allow if {
+  input.image.host = "dhi.io"
+  input.image.isCanonical
+}
+
+deny_msg contains msg if {
+  not allow
+  input.image
+  input.image.host != "dhi.io"
+  msg := sprintf("image %s is not from dhi.io; base image must be Docker Hardened Images", [input.image.ref])
+}
+
+deny_msg contains msg if {
+  not allow
+  input.image.host = "dhi.io"
+  not input.image.isCanonical
+  msg := sprintf("image %s must be pinned by digest (@sha256:...)", [input.image.ref])
+}
+
+decision := {"allow": allow, "deny_msg": deny_msg}
+
+
+#buildx evaluates build policy one for each build input, with that input's details in input. Policy has three
+#parts:
+
+
+    default allow := false makes it deny by default. An input is allowed only if one of the allow rules 
+    matches it. Several allow rules act as OR, and the conditions inside one rule act as AND. allow if 
+    input.local lets Buildx read your build context. Without it, Buildx can’t read the Dockerfile, so every 
+    build would fail. The two image rules allow Docker’s build tooling, and allow images from dhi.io only when 
+    isCanonical is true: the reference in the Dockerfile includes a digest. A tag can be moved to different 
+    content. A digest can’t.
+
+The deny_msg rules don’t change the decision. They explain it, so the person whose build fails knows what to 
+change.
+
+COPY --from=builder names a stage in the same Dockerfile, not an image, so it isn’t a separate input. COPY 
+--from=<image> would be, and the policy would check it like a FROM.
+
+#see build refused
+
+build image
+docker build -t org/my-app:1.1 .
+
+#failure is correct here, because even though the right registry is being used, the tag is not specifying a digest. 
+#The log under the summary shows every source the policy checked: the build context and the Dockerfile frontend are
+#allowed, and both FROM images are denied with your deny_msg. Buildx stops before running npm ci or any other
+#instruction, so a noncompliant Dockerfile costs seconds, not a full build.
+
+#Debugging
+#when a denial is not what is expected,a sk buildx to show what the policy saw. --progress=plain prints each policy
+#decision, and --policy log-level=debug adds the full input for every source. The output below is the policy step,
+# #1, only. The other build steps and the error summary that follow it are left out:
+
+docker buildx build --progress=plain --policy log-level=debug .
+
+
+    The Dockerfile frontend is an input too. The # syntax= line makes BuildKit pull docker/dockerfile:1, and 
+    Buildx checks it against your policy like any other image. That’s why the policy allows Docker’s build 
+    tooling. A strict registry allowlist without that rule fails on the first line of the Dockerfile. ref has 
+    a tag and no digest. That’s the field isCanonical is derived from, so it’s missing from the dhi.io inputs 
+    and present on the frontend once Buildx has resolved it by digest. The unknowns line lists fields Buildx 
+    hasn’t fetched yet, such as the image’s labels and signatures. It fetches them only when a rule needs 
+    them.
+
+To check one source without a whole build, use docker buildx policy eval. It prints the denial message when 
+the policy refuses the source, and nothing when it allows it:
+
+docker buildx policy eval docker-image://node:22 
+docker buildx policy eval docker-image://dhi.io/node:22-alpine3.23@sha256:920a7460ab7ac19ce6a9a38fb23b244bcfed1cf78705f7fe117195c58b307f4d
+
+#find digest each tag points to now:
+
+docker buildx imagetools inspect dhi.io/node:22-alpine3.23-dev --format "{{.Manifest}}"
+docker buildx imagetools inspect dhi.io/node:22-alpine3.23 --format "{{.Manifest}}"
+
+#use top-level Digest, image index. Covers every platform, so the same Dockerfile builds on an intel CI runner
+#and an Apple silicon laptop. Update both FROM lines. Keeping tag in front of the digest is allowed and tells the
+#reader which version the digest is:
+
+FROM dhi.io/node:22-alpine3.23-dev@sha256:5a246642c318fa2e6cb32e5910b0d0936cd83605cc139b4e0218ab1d6011db10 AS builder
+WORKDIR /usr/src/app
+COPY package*.json ./
+RUN npm ci --omit=dev
+COPY . .
+
+FROM dhi.io/node:22-alpine3.23@sha256:6dd59a6e6d44eef9270a26e9790a4f1d11edbda206aa73305f8fca69837f3490
+ENV PATH=/app/node_modules/.bin:$PATH
+COPY --from=builder --chown=node:node /usr/src/app /app
+WORKDIR /app
+CMD ["node", "index.js"]
+
+rebuild, and this time add an SBOM and provenance attestations and push the result, and scout policies later 
+in the lesson check for them
+
+docker buildx build --sbom=true --provenance=mode=max --push -t org/my-app:1.1 .
+
+#same policy ran again, in the loading policies step, and every input passed: the context, the frontend, the 
+#sbom scanner, and both pinned base images
+
+Pinning by digest means you stop receiving base image updates automatically, including security fixes. 
+Something has to bump the digest: a tool such as Dependabot or Renovate, or a scheduled job. Scout’s No 
+outdated base images policy, later in this guide, tells you when a pinned digest has fallen behind its tag.
+
+#testing the policy a policy is code that decides whether your team can ship, so test it like code. docker 
+#buildx policy test runs OPA-style unit tests against mocked inputs, without building or contacting a 
+#registry.
+
+Create Dockerfile_test.rego next to the policy. Test files end in _test.rego, use the same package docker, and each
+test's name starts with test_:
+
+docker buildx policy test 
+#the command runs OPA-style unit tests against mocked inputs, without building or contacting a registry
+
+package docker 
+test_local_context_allowed if {
+  decision.allow with input as {"local": {"name": "."}}
+}
+
+test_pinned_dhi_image_allowed if {
+  decision.allow with input as {"image": {
+    "ref": "dhi.io/node:22-alpine3.23@sha256:6dd59a6e6d44eef9270a26e9790a4f1d11edbda206aa73305f8fca69837f3490",
+    "host": "dhi.io",
+    "fullRepo": "dhi.io/node",
+    "isCanonical": true,
+  }}
+}
+
+test_unpinned_dhi_image_denied if {
+  result := decision with input as {"image": {
+    "ref": "dhi.io/node:22-alpine3.23",
+    "host": "dhi.io",
+    "fullRepo": "dhi.io/node",
+    "isCanonical": false,
+  }}
+  not result.allow
+  "image dhi.io/node:22-alpine3.23 must be pinned by digest (@sha256:..)" in result.deny_msg
+test_docker_hub_image_denied if {
+  not decision.allow with input as {"image": {
+    "ref": "docker.io/library/node:22",
+    "host": "docker.io",
+    "fullRepo": "docker.io/library/node",
+    "isCanonical": false,
+  }}
+}
+ 
+#every test overrides input with with input as, then asserts on the decision. Third test checks the message as well
+#as the decision, so a change that breaks the explanation fails too. Run tests; reported in alphabetical order:
+
+docker buildx policy test .
+
+# when test fails, the output shows the input, the full decision, and any input fields the policy needed but 
+# the test did not provide. To build test inputs from real sources, use docker buildx policy eval --print. 
+
+#what build policies dont do
+
+#build policy runs ont the machine doing the build, from file in the repository. Anyone with write permission 
+#to the repository can edit or delete Dockerfile.rego, and anyone building locally can skip it with --policy 
+#disabled=true. It is a guardrail for the people following the rules, not a control against the people who
+#aren't. 
+
+#it becomes control when only builds that can ship are the ones your CI runs, and CI names the policy file 
+#instead of relying on automatic loading: --policy filename=Dockerfile.rego, strit=true fails the build if the 
+#file is missing or the builder can't evaluate policies. --policy strict=true on its own isn't enough: with no
+#Dockerfile.rego next to the Dockerfile, the build runs without a policy. 
+
+#check image with scout policies
+
+#build policy can not see what npm ci installed, which user the image runs as, or whether its attestations were 
+#attached. Docker Scout can. 
+
+#docker scout policy indexes the image into an SBOM, adds vulnerability and VEX data, and evaluates each policy in
+#the CLI. No data is sent to the scout service. Without other options, it uses a set of built-in policies. 
+
+#tune those built-in policies to match your standards with a policy configuration file. Create policies.json 
+#in app directory
+
+{
+  "policies": [
+    {
+      "name": "approved-base-images",
+      "config": {
+        "allowed_base_images": ["dhi.io/*"]
+      }
+    },
+    {
+      "name": "fixable-vulnerabilities",
+      "config": {
+        "severities": ["CRITICAL", "HIGH"]
+        "grace_period_days": 7
+      }
+    },
+    {
+      "name": "copyleft-license",
+      "enabled": false
+    }
+  ]
+}
+
+
+# each entry names a policy by its stable ID. first one restricts no unapproved base images to dhi.io, which 
+# checks the same rule as your build policy from the other side: it reads the base image from the provenance 
+# attestation. The second keeps the default severities for No fixable critical or high vulnerabilities, and 
+# gives your team seven days to fix a newly disclosed CVE before the policy fails. The third turns of No 
+# copyleft license: Alpine packages in the hardened base image, such as libgcc, libstdc++, and 
+# alpine-baselayout-data, carry GPL, LGPL, or MPL licenses, so every image on this base fails it. Policies
+# you don't list run with their defaults. 
+
+
+#evaluate image you pushed
+docker scout policy org/my-app:1.1 --policy-config policies.json 
+
+#Most of policies passed , with no copyleft license turned off. Base image is current and from dhi.io, the DHI 
+#runtime runs as a non-root user, and the SBOM and provenance attestations from the build are attached. Without the
+# copyleft-license entry, the same image reports Copyleft licensed packages found for 7 packages, and the status is
+#FAILED (5-7 policies met). Health score is weighted score of passed policies. Exact layout of this report varies
+#between Scout CLI versions.
+
+#your results may be differ.
+
+
+#no outdated or unapproved base image will read the base image from the provenance attestations. Image built 
+#without --provenance has no base image record, so both policies pass without checking anything. supply chain 
+#attestations is the one that fails
+
+#writing custom scout policy
+#built-in policies do not cover the last rule from th wiki page: every image records the repository it was built from
+#, so whoever is on call can find the source of a running image. You can write that rule yourself.
+
+#A scout policy is a Rego module in docker.scout package. It defines a boolean pass and a set of violation 
+#objects, and a # METADATA block tells the CLI how to show the result. Create a policies directory with one file:
+
+# METADATA
+# title: Source repository label
+# description: Images must name the myorg repository they were built from.
+# custom:
+#   name: source-label
+#   result_type: generic
+#   weight: 10
+#   not_compliant_title: Missing source repository label
+#   details_order:
+#   - label
+#   - reason
+package docker.scout
+
+import rego.v1
+
+default pass := false
+
+pass if {
+    count(violation) == 0
+}
+
+source := object.get(input, ["source", "image", "config", "config", "Labels", "org.opencontainers.image.source"], "")
+
+violation contains v if {
+    not startswith(source, "https://github.com/myorg/")
+    v := {
+        "message": "Image does not name the myorg repository it was built from",
+        "detail": {
+            "label": "org.opencontainers.image.source",
+            "reason": "missing, or not a github.com/myorg repository",
+        },
+        "remediation": "Add LABEL org.opencontainers.image.source=\"https://github.com/myorg/<repo>\" to the 
+        final stage",
+    }
+}
+
+#input is enriched SBOM, and input input.source.image.config holds the image's configuration, including its 
+#labels. object.get returns an empty string when the label is missing, so a missing label and a wrong one both 
+#produce a violation.custom.name is stable ID used to configure the policy in policies.json, 
+#not_compliant_title is the row title when the policy fails, and details_order sets the columns of the 
+#violation table.
+
+#evaluate the image against it. Add --exit-code so the command reports the result the way a pipeline reads it,
+#and print the exit code afterwards:
+
+docker scout policy org/my-app:1.1 --policy-dir ./policies --exit-code
+
+echo $?
+
+
+#failure is expected: nothing in dockerfile sets the label. The report shows each violation's detail, not its
+#remediation. With --exit-code, an unmet policy returns 2 instead of 0, so any CI system can stop on it.
+
+#Notice that one policy ran. When you pass --policy-file or --policy-dir, the built-in policies aren't loaded.
+
+#Debugging a custom policy
+#When a custom policy fails and you can't tell why, write the raw evaluation result to a file:
+
+docker scout policy org/my-app:1.1 --policy-dir ./policies --result-file result.json
+cat result.json
+#bindings holds every rule the policy computed, not only the result. Here, source is an empty string, so the 
+#label really is missing, and the policy logic isn't at fault. For more detail, add print() calls to the rules 
+#and set "debug": true in policies.json.
+
+#fixing the image: add label to the final stage of the Dockerfile
+
+# syntax=docker/dockerfile:1
+
+FROM dhi.io/node:22-alpine3.23-dev@sha256:6721841fb09d27f6f644a5524dc75bc0e5d9114787eaa567df4a50e1dc639eec AS builder
+WORKDIR /usr/src/app
+COPY package*.json ./
+RUN npm ci --omit=dev
+COPY . .
+
+FROM dhi.io/node:22-alpine3.23@sha256:920a7460ab7ac19ce6a9a38fb23b244bcfed1cf78705f7fe117195c58b307f4d
+LABEL org.opencontainers.image.source="https://github.com/myorg/my-app"
+ENV PATH=/app/node_modules/.bin:$PATH
+COPY --from=builder --chown=node:node /usr/src/app /app
+WORKDIR /app
+CMD ["node", "index.js"]
+
+#build and push new version, then evaluate it again:
+
+docker buildx build --sbom=true --provenance=mode=max --push -t omarnader456/my-app:1.2 .
+docker scout policy omarnader456/my-app:1.2 --policy dir ./policies --exit-code
+echo $?
+
+#policy passes, and the command exits 0. LABEL doesn't add a build step, so the build output has no line for it.
+
+#In CI, you dont usually write this label by hand. docker/metadata-action generates org.opencontainers.image.source
+#from the GitHub repository, and the policy then checks that it's there and points at your organization.
+
+
+#running built-in and custom policies together Your standards are the built-in policies and your custom one, 
+#so the check that gates a release needs both. Because local policy files replace the built-in set, publish 
+#the built-in set to a registry as an OCI policy bundle first, where OCI refers to packaging policy as code, 
+#like rego and scout policies, as an OCI artifact in a container registry so teams can version, distribute, 
+#and evaluate it.
+
+docker scout policy publish org/scout-policies:1.0 
+docker scout policy org/my-app:1.2 --policy-bundle org/scout-policies:1.0 --policy-dir ./policies 
+--policy-config policies.json --exit-code
+
+#for custom built policy make sure it is a .rego file the last command is the entire standard in one check: 
+#the bundle, the custom policy, and your configuration, which turns off NO copyleft licenses in the bundle as it
+#did for the built-in set. A bundle also gives every repository in your organization the same version of the rules.
+#publish a new tag when the rules change, and each team adopts it by changing one reference.
+
+Docker publishes the policies that Docker Hardened Images are held to as the dhi/policies bundle. You can 
+evaluate your own images against it with --policy-bundle dhi/policies:latest. Some of its policies require 
+signed attestations and scan results that a plain docker buildx build doesn’t produce.
+
+

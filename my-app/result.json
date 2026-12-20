@@ -1,0 +1,31 @@
+{
+  "source-label": {
+    "pass": false,
+    "violations": [
+      {
+        "label": "org.opencontainers.image.source",
+        "reason": "Missing or not a github.com/omarnader456 repository"
+      }
+    ],
+    "bindings": {
+      "source": "",
+      "violation": [
+        {
+          "detail": {
+            "label": "org.opencontainers.image.source",
+            "reason": "Missing or not a github.com/omarnader456 repository"
+          },
+          "message": "Image does not name an omarnader456 GitHub repository as its source",
+          "remediation": "Add LABEL org.opencontainers.image.source=\"https://github.com/omarnader456/DockerStudy/tree/main/my-app\" to the final Dockerfile stage"
+        }
+      ]
+    },
+    "metrics": {
+      "timer_rego_external_resolve_ns": 441,
+      "timer_rego_input_parse_ns": 5573618,
+      "timer_rego_query_compile_ns": 49983,
+      "timer_rego_query_eval_ns": 223077,
+      "timer_rego_query_parse_ns": 40145
+    }
+  }
+}

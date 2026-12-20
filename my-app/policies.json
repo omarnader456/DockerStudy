@@ -1,0 +1,22 @@
+{
+  "policies": [
+    {
+      "name": "approved-base-images",
+      "config": {
+        "allowed_base_images": ["dhi.io/*"]
+      }
+    },
+    {
+      "name": "fixable-vulnerabilities",
+      "config": {
+        "severities": ["CRITICAL", "HIGH"],
+        "grace_period_days": 7
+      }
+    },
+    {
+      "name": "copyleft-license",
+      "enabled": false
+    }
+  ]
+}
+

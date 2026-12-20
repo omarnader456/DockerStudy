@@ -60,3 +60,6 @@ https://docs.docker.com/learn/content/find-and-fix-vulnerabilities-before-you-sh
 
 https://docs.docker.com/learn/content/document-vulnerabilities-that-dont-affect-your-app/?path=secure-your-software-supply-chain
 
+##Lesson 9.5 resources
+
+https://docs.docker.com/learn/content/enforce-your-container-standards/?path=secure-your-software-supply-chain
