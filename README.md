@@ -63,3 +63,19 @@ https://docs.docker.com/learn/content/document-vulnerabilities-that-dont-affect-
 ##Lesson 9.5 resources
 
 https://docs.docker.com/learn/content/enforce-your-container-standards/?path=secure-your-software-supply-chain
+
+##Lesson 9.6 resources
+
+https://docs.docker.com/learn/content/prove-where-your-image-came-from/?path=secure-your-software-supply-chain
+
+https://kyverno.io/docs/policy-types/image-validating-policy/
+
+https://main.kyverno.io/docs/installation/installation/
+
+https://kyverno.io/docs/policy-types/image-validating-policy/
+
+https://main.kyverno.io/docs/guides/applying-policies/
+
+https://kyverno.io/docs/guides/migration-to-cel/
+
+

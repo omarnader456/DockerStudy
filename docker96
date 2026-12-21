@@ -1,0 +1,369 @@
+#prove where container came from
+
+#production runs, but during an incident review is the container running in the cluster the one your team 
+#built and reviewed? The tag can't answer that. A tag is a name that the registry lets anyone with push access 
+#move. A CI job with a leaked token, a teammate testing a fix, or an attacker can push a different image as 
+#org/my-app:1.0. The registry will accept it without comment, and next pull gets the new image
+
+#You need evidence tied to the artifact itself, not to its name. This lesson identifies the image by its digest,
+#sign that digest with a Cosign key pair, and verify the signature. Then you push a different image over the tag
+#and watch verification catch it.
+
+#todo
+1- look up digest that org/my-app:1.0 currently points at
+2- generate a key pair and sign that digest
+3- verify the signature, and find it stored next to the image in the registry
+4- push push a different image over the tag, and watch verification fail
+5- attach a signed VEX attestation to the image
+6- see a cluster that requires signature reject the image pushed over the tag
+
+#start
+#pull base image, need to login to docker dhi.io with docker id; can use any image you can push instead. 
+#signing doesn't depend on what the image contains
+
+#digest is sha256 hash on image's manifest. manifest lists the image's configuration and layers by their own 
+#hashes, so changing any byte of the image produces a different digest. You can't push different content under
+#an existing digest. Only able to push it under a new one.
+
+#what current build points to right now
+docker buildx imagetools inspect org/my-app:1.2
+
+#top level Digest belongs to image index. The index lists the image for each platform, plus the build 
+#attestations that BuildKit attached. When someone pulls org/my-app:1.2, the registry resolves the tag to this
+#index digest, so this is the digest to sign.
+
+#store it in a variable for the rest of this guide
+export IMAGE=docker.io/org/my-app@sha256:e86ebd14ce8c951d3d26e241be650b11de18955e55b4a3061f49935714d75c57
+
+#image noe names an exact artifact. It will still name that artifact next week, whatever happens to the tag.
+
+#generate a key pair
+
+#cosign is able to sign with a key pair you manage, or without one ("keyless"), using a short-lived 
+#certificate tied to an identity such as a CI workflow. A local key is the simplest way to see how signing 
+#works, so this guide uses one. In ~/my-app, generate it:
+
+cosign generate-key-pair
+
+#i stored the priv key password in a file outside the project directory and just piped it as input to cosign 
+#generate-key-pair command
+
+cat ~/<priv-key-pass-file> | cosign generate-key-pair
+
+
+    cosign.key is the private key, encrypted with the password you just entered. Anyone who has the file and 
+    the password can sign as you. Never commit it. cosign.pub is the public key. Verifiers use it to check 
+    signatures, and it can’t sign anything, so it’s safe to commit and share.
+
+
+#key file on laptop is fine for learning, but not good solution for production signing key. cosing 
+#generate-key-pair --kms creates the key in a cloud key management service instead, so the private key never 
+#exists as a file.
+
+# sign the image by digest
+
+#no signing of tag should be done, only digest
+
+cosign sign --key cosign.key $IMAGE
+
+
+    The signature went to the registry. Cosign pushed it to the same repository as a separate artifact that 
+    refers to the image’s digest. The image itself isn’t modified, and its digest stays the same.
+
+    The signing event was recorded in a public log. By default, Cosign records the signature in Rekor, 
+    Sigstore’s public transparency log, without asking first, even when the repository is private. The entry 
+    holds a hash of the signed statement, which names the digest, plus the signature and your public key, and 
+    it can’t be removed. Your image’s contents are not uploaded.
+
+Why the digest? Signing myorg/my-app:1.0 means Cosign first resolves the tag, and the tag can move between the 
+time you check the image and the time you sign it. Cosign warns if you try:
+
+#if someone has the public key, they can check the image with cosign verify --key cosign.pub $IMAGE
+
+cosign verify --key cosign.pub $IMAGE
+
+#cosign claims were validated. The signed payload names a digest, and that digest matches the Image being verified.
+#The signature belongs to this exact artifact, not just to something in the same repository.
+
+##existence of the claims in the transparency log was verified offline. The signature carries proof that it 
+##was entered in Rekor, so it can't have been created provately and attached later without a trace. Cosign checks 
+#that proof without contacting Rekor.
+
+#signature was verified against specified public key. Only the holder of cosign.key could have produced this 
+#signature.
+
+#cosign verify exits with status 0 on success and non-zero on failure, so a script or pipeline can act on it.
+
+#Find the signature in the registry
+
+##The signature is stored next to the image, not inside it. cosign tree lists everything that refers to a digest:
+
+cosign tree $IMAGE
+
+#cosign 3 stores the signature as an OCI referrer: a small artifact whose manifest names the image digest as 
+#its subject. The layer under it is a Sigstore bundle, which holds the signature and the transparency log proof. 
+# Because the signature points at the digest, it can't follow a tag anywhere.
+
+cosign triangulate, which older guides use to find a signature’s location, is deprecated as of Cosign 3.0.5. 
+It only knows the tag-based layout that Cosign 2.x used. Use cosign tree instead.
+
+#push over the tag , and watch verification fail
+
+#simulate the problem from the start of this lesson. Someone changes index.js, rebuilds, and pushes the result as 
+#org/my-app:1.0. check the tag:
+
+docker buildx imagetools inspect org/my-app:1.2
+cosign verify --key cosign.pub docker.io/org/my-app:1.0
+
+#also i used last lesson command for rebuild which had sbom and provenance
+
+#Tag now resolves to sha256:..., nothing signed that digest. Our signature is still in the registry, but it names
+#different hash sha256, so can not be used to vouch for the new image. A tampered image fails the same way:
+#changing any layer changes the digest, and the signature no longer matches.
+
+#original image still can be used, verify it with digest
+cosign verify --key cosign.pub $IMAGE
+
+#Practical rule: deploy by digest that you verified first. cosign verify accepts a tag, but it resolves the tag
+#when it runs. If you verify org/my-app:1.0 and then deploy org/my-app:1.0, the tag can move in between.
+
+#attach a signed attestation
+
+#A signature says "this key approved this digest." An attestation is a signed statement about a digest:
+#an SBOM, build provenance, or a VEX document. Cosign signs these with the same key, and stores them as referrers in
+#the same way.
+
+#Suppose Docker Scout reports CVE-2024-29415 in the image's ip package, which has no fixed version, and your team
+#has established that the vulnerability function never runs. An OpenVEX document records that claim
+
+{
+  "@context": "https://openvex.dev/ns/v0.2.0",
+  "@id": "https://openvex.dev/docs/public/vex-749f79b50f5f2f0f07747c2de9f1239b37c2bda663579f87a35e5f0fdfc13de5",
+  "author": "security@myorg.example",
+  "timestamp": "2026-10-15T09:20:22.395824Z",
+  "version": 1,
+  "statements": [
+    {
+      "vulnerability": { "name": "CVE-2024-29415" },
+      "products": [
+        {
+          "@id": "pkg:docker/myorg/my-app@1.0",
+          "subcomponents": [{ "@id": "pkg:npm/ip@2.0.1" }]
+        }
+      ],
+      "status": "not_affected",
+      "justification": "vulnerable_code_not_in_execute_path"
+    }
+  ]
+}
+
+#use vec document constructed before in i believe lesson 9.4 
+
+#attach it and verify
+
+cosign attest --key cosign.key --type openvex --predicate ./.vex/CVE-2024-29415.vex.json $IMAGE 
+cosign verify-attestation --key cosign.pub --type openvex $IMAGE2 > /dev/null
+cosign tree $IMAGE
+
+#i redid everything using already rpesent private public cosign keys and just dd the same thing for my-app:1.0 
+#instead of version 1.2 because the vex document used that image's digest and it was easier than having to 
+#redo all that
+
+#cosign verify-attestation also prints the signed envelope on standard output. Redirecting it to /dev/null 
+#leaves only the checks. Without the redirect, decode the envelope's payload field to read the VEX statement 
+#that was verified.
+
+#--type openvex sets the attestation's predicate type to https://openvex.dev/ns, which is what a verifier, or 
+#an admission policy, asks for. Image digest is still the same. Both artifacts are rederrers.
+
+#Docker Scout reads VEX attestations that you attach with docker scout attestation add, and Docker Hardened 
+#Images ship their own signed VEX. This guide uses cosign attest to show how a signed attestation is bound
+#to a digest. It doesn't claim that scout consumes cosign-attached VEX. Use the Scout workflow when you want
+#Scout to suppress the CVE.
+
+#See a cluster reject the image can be verified on laptop as evidence of cluster rejection. A cluster that 
+#runs nothing without that evidence is enforcement. The following cluster already has kyverno installed, with 
+#an ImageValidatingPolicy named require-signed-my-app. The policy admits a myorg/my-app image into the 
+#production namespace only if a signature on its digest verifies against the identity the policy trusts. The 
+#identity in this case is your release workflow, not cosign.pub
+
+kubectl create deployment my-app -n production
+--image=docker.io/org/my-app@sha256:e557c8543fbf64c5c4df4cacfa5fa6a96daf96f4324827eccd937448c0818c35
+
+#cluster ran same check you ran by hand. It looked for a signature on that digest, found none from the identity
+#it trusts, and refused the Deployment before anything was stored or pulled. The unsigned image never started.
+
+#policy also rejects the image you signed in this guide. A key on your laptop is not the identity the cluster
+#trusts. Production signatures come from the pipeline. 
+
+#install kyverno on your kubernetes cluster
+
+#first make sure cluster is running (i already installed minikube and kubectl before)
+
+minikube start --driver=docker
+
+#check with
+hubectl get nodes
+
+#should see node with status ready
+
+#make sure you have helm, check with
+helm version
+
+#official helm installation script (get it from github with this curl command
+
+curl -fsSL -o get_helm.sh https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-4
+
+give yourr logged in user full permissions
+chmod 700 get_helm.sh
+run script
+./get_helm.sh
+
+#verify it installed correctly with
+helm version
+
+#add kyverno helm repository
+helm repo add kyverno https://kyverno.github.io/kyverno/
+
+#update 
+
+helm repo update
+
+#install kyverno
+helm install kyverno kyverno/kyverno \
+--version 3.10.0 \
+-n kyverno \
+--create-namespace
+
+#verify installation
+kubectl get pods -n kyverno
+
+#checking that kubernetes recognizes the ImageValidatingPolicy resource type
+
+kubectl get crd imagevalidatingpolicies.policies.kyverno.io 
+
+#verify original signature
+
+cosign verify \ --key cosign.pub \ docker.io/omarnader456/my-app@sha256:digest(i used one for app version 1.2 
+but the one verified with cosign not the second one pushed to docker hub but not verified)
+
+#success means signed image can be used as positive test
+
+create ImageValidatingPolicy
+
+polic name: require-signed-my-app
+
+#configure it to:
+-apply to deployments in production namespace
+-match images from docker.io/omarnader456/my-app
+-verify signatures using your cosign public key
+-deny deployments whose images fail verification
+
+#kyverno current ImageValidatingPolicy API supports matching image references, specifying Cosign attestors,
+#and enforcing verification using CEL expressions.
+
+step A create policy file
+nano require-signed-my-app.yaml
+
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+
+metadata:
+  name: require-signed-my-app
+
+spec:
+  validationActions:
+    - Deny
+
+  failurePolicy: Fail
+
+  evaluation:
+    background:
+      enabled: false
+
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: production
+
+    resourceRules:
+      - apiGroups:
+          - apps
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - deployments
+
+  matchImageReferences:
+    - glob: "docker.io/omarnader456/my-app*"
+
+  attestors:
+    - name: cosign
+      cosign:
+        key:
+          data: |
+            -----BEGIN PUBLIC KEY-----
+            REPLACE_WITH_YOUR_ACTUAL_PUBLIC_KEY
+            -----END PUBLIC KEY-----
+
+  validations:
+    - expression: >-
+        images.containers.map(image,
+        verifyImageSignatures(image, [attestors.cosign])).all(e, e > 0)
+      message: "Image signature verification failed: image is not signed by a trusted key"
+
+#this policy designed specifically for your deployment creation command rather than relying on automatic
+#generation of deployment rules from a Pod Policy.
+
+#apply policy
+kubectl apply -f require-signed-my-app.yaml 
+
+verify with
+kubectl get imagevalidatingpolicies
+
+#should see
+require-signed-my-app
+
+#inspect its status
+
+kubectl describe imagevalidatingpolicy require-signed-my-app
+
+test signed image
+#create namespace first
+(if namespace alreay preaetn can delte it also with kubctl delete namespace <name>)
+
+kubectl create namespace production \
+-dry-run=client -o yaml | kubecctl apply -f
+
+#--dry-run generates the YAML manifest for the namespace locally without creating it, allowing kubectl apply 
+#to create or update the resource idempotently (meaning created in a way that repeated calls would produce the 
+#same result)
+##the dry run will simulate creating namespace locally without contacting api server, and it will print the 
+##resulting yaml definition to standard output (-o yaml).
+# | kubectl apply -f -: takes generated yaml from standard input (-f -) and applies it declaratively. 
+#this avoids error if namespace already exists and creates it if not.
+
+check
+kubectl get deployments -n production
+
+#testing modified image 
+make sure you have the modified image hash
+i did this by using buildx imagetools to get new digest for version 1.2 from dockerhub
+docker buildx imagetools inspect org/my-app:1.2 --format "{{.Manifest}}"
+
+#create deployment using this digest
+kubectl create deployment my-app-unsigned \
+-n production \
+--image=docker.io/org/my-app@sha256:<new hash digest>
+
+#expected result
+admission webhook denied the request
+
+policy require-signed-my-app:
+Image signature verification failed:
+image is not signed by a trusted key
+
+

@@ -3,7 +3,10 @@ const express = require("express");
 const app = express();
 
 app.get("/", (req, res) => {
-  res.json({ status: "ok" });
+  //just trying to change the digest with random additions to the code base
+
+         
+         res.json({ status: "ok" });
 });
 
 app.listen(3000, () => {
