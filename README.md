@@ -79,3 +79,9 @@ https://main.kyverno.io/docs/guides/applying-policies/
 https://kyverno.io/docs/guides/migration-to-cel/
 
 
+##Lesson 9.7
+
+
+https://docs.docker.com/learn/content/build-a-trusted-delivery-pipeline/?path=secure-your-software-supply-chain
+
+

@@ -1,0 +1,598 @@
+#build a trusted container delivery pipeline
+
+#team pushes 1.0; it works but nothing in repo tells us which commitit it was built from , whether it passed your 
+#vulnerability policy, or who pushed it. anyone with push access can overwrite tag later, and deployment would pull
+#new image without noticing
+
+#release pipeline fixes this by making one place, a GitHub Actions workflow, the only thing that produces a 
+#releasable image. It builds the image, records how it was built, checks it against policy, and signs it.
+#The signature is tied to the workflow's identity, so a cluster can later require "signed by this workflow, on this
+#branch" and refuse everything else.
+
+#this lesson writes such a workflow for org/my-app, watches its policy gate stop a vulnerable build before anything
+#is signed, fix the build, and then verify the signed release from your own machine.
+
+#what you will build
+
+#one workflow file, .github/workflows/release.yml, that runs on every push to main:
+
+1- build the image and push it under a commit tag, with an SBOM and max-level provenance attached
+2- analyze it with Docker Scout and list fixable vulnerabilities in the job summary
+3- evaluate policy with Docker Scout, and fail the job if any policy is not met
+4- sign the image digest with keyless cosign, using the workflow's GitHub OIDC token, and attach a signed SBOM
+   attestation with the same identity
+5- publish the release tag, 1.1, on that same digest.
+
+#release version was pushed by hand. Ask Cosign whether the release workflow signed it. A keyless signature is 
+#checked against two values: the identity in the signing certificate and the OIDC issuer that vouched for it. Set
+#both once, so the commands that follow stay readable:
+
+export IDENTITY=https://github.com/org/my-app/.github/workflows/release.yml@refs/heads/main
+export ISSUER=https://token.actions.githubusercontent.com
+cosign verify docker.io/org/my-app@sha256:<digest>
+
+The command verifies by digest, not by the 1.0 tag, because a tag can be moved to a different image at any 
+time. Nothing has signed this digest, so there is nothing to verify. That’s the gap the workflow closes.
+
+
+#give workflow registry access
+
+#workflow pushes to docker hub and pulls the base image from dhi.io, so it needs a docker username and access 
+#token. Store the username as a repository variable and the token as a secret, so the token never appears in 
+#the workflow file or its logs:
+
+
+gh variable set DOCKERHUB_USERNAME --body org-ci
+
+#gh - Github CLI
+#variable - manage GitHub Actions variables
+#set - Create or Update a variable
+#DOCKERHUB_USERNAME - Name of the variable
+#--body - specifies the variable's value
+#org-ci - example docker hub username
+
+#resulting github variable will be DOCKERHUB_USERNAME = org-ci
+
+#workflow retrieves variable using  ${{ vars.DOCKERHUB_USERNAME }}
+
+#GitHub supports storing these configuration variables at the repository level
+
+#generate docker hub access token
+
+#configure access token from account settings with read and write access to the repo
+#configure Github cli
+check authentication with
+gh auth status
+if not logged in login with
+gh auth login
+#make sure your inside your directory with github project and connected to remote repository
+git remote -v
+
+should see two origin tags
+
+check variables set with
+gh variable list
+
+#variables are created on GitHub, and workflow can access them
+
+gh secret set DOCKERHUB_TOKEN
+#create a secret to store the access token
+also cat <secret-file> | gh secret set DOCKERHUB_TOKEN to pipe token to command
+
+verify secrets with
+gh secret list
+
+#secrets refrred to using ${{ secrets.DOCKERHUB_TOKEN }}
+
+#write release workflow create .github/workflow/release.yml. The file name and the branch matter. They become 
+#part of the signing identity, as you'll see when you verify the signature
+
+name: release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  IMAGE: docker.io/org/my-app
+  VERSION: "1.1"
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: check out the repository
+        uses: actions/checkout@v6
+
+      - name: log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          registry:docker.io
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: set up docker buildx
+        uses: docker/setup-buildx-action@v4
+        
+      - name: Tag the candidate with the commit
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: type=sha
+
+      # 1. Build, attest, and push the candidate
+      - name: Build and push
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          push: true
+          sbom: true
+          provenance: mode=max
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      # 2. Analyze: report fixable vulnerabilities in the job summary
+      - name: Analyze vulnerabilities
+        uses: docker/scout-action@v1.26.0
+        with:
+          command: cves
+          image: registry://${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          only-severities: critical,high
+          only-fixed: true
+
+      # 3. Gate: fail the job if any policy is not met
+      - name: Evaluate policy
+        uses: docker/scout-action@v1.26.0
+        with:
+          command: policy
+          image: registry://${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          policy-config: policies.json
+          exit-code: true
+
+      # 4. Sign the digest with the workflow's OIDC identity
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v4.1.2
+        with:
+          cosign-release: v3.1.3
+
+      - name: Sign the image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      - name: Attest the SBOM
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          docker buildx imagetools inspect "${IMAGE}@${DIGEST}" \
+            --format '{{json .SBOM.SPDX}}' > sbom.spdx.json
+          cosign attest --yes --type spdxjson \
+            --predicate sbom.spdx.json "${IMAGE}@${DIGEST}"
+
+      - name: verify the signature
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: >
+          cosign verify "${IMAGE}@${DIGEST}"
+          --certificate-identity "https://github.com/org/my-app/.github/workflows/release.yml@refs/heads/main"
+          --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+
+      # 5. publish: point the release tag at the signed digest
+      - name: Publish the release tag
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: docker buildx imagetools create --tag "${IMAGE}:${VERSION}" "${IMAGE}@${DIGEST}"
+
+
+#next to workflow, create policies.json. The policy step reads it from the checked-out repository to adjust scout's
+#built-in policies:
+
+{
+  "policies": [
+    {
+      "name": "copyleft-license",
+      "enabled": false
+    }
+  ]
+}
+
+
+#permission: id-token: write
+
+#id-token: write lets the job request an OIDC token from GitHub. That token is the workflow's proof of who it 
+#is, and Cosign exchanges it for a signing certificate. Without this permission, the sign step fails, because the
+#job has no identity to sign with. contents: read is all the job needs to check out the code. Granting nothing
+#else keeps the token GitHub gives the job as narrow as possible.
+
+#Build: attestations come from the build
+
+#The build step pushes the image under a commit tag such as sha-dnffds, not under 1.1. That's a candidate, not 
+#a release.
+
+#sbom: true and provenance: mode=max make BuildKit generate the attestations while it builds, and store them 
+#with with the image in the registry. They can't be added at the end, because only the build knows what went 
+#into the image. Max-level provenance records the build's materials, such as the base image digest, the source
+#repository and commit, and the build parameters. 
+
+#docker/build-push-action adds priovenance by default, but only at mode=min for a private repository, so 
+#setting mode=max explicitly gives you the same evidence either way. Attestations need the image pushed directly
+#to a registry, which is why this step uses push: true rather than loading the image into the runner.
+
+#max-level provenance includes the values of build arguments. If your build passes a credential as a --build-arg,
+#it ends up in an attestation anyone who can pull the image can read. Use a secret mount instead.
+
+#The step's digest output, steps.build.outputs.digest, is the content address of exactly what was pushed. 
+#Every step after this one refers to the image by that digest, never by a tag, so they all operate on the same 
+#artifact even if someone moves a tag in the meantime. 
+
+#analyze and gate: a report and a decision
+
+#two scout steps look similar, but they do different jobs. cves with only-fixed: true lists the critical and 
+#high vulnerabilities that have a fix, so the person reading the job summary knows what to do. It reports and 
+#doesn't fail.
+
+#policy evaluates the image against Docker Scout's policies, such as no fixable critical or high 
+#vulnerabilities, supply chain attestations present, and a non-root default user. With exit-code: true, an 
+#unmet policy fails the step, and GitHub Actions skips every step after it. That's the gate: signing and 
+#publishing never run
+
+#registry:// prefix tells scout to read the image and its attestations from the registry rather than looking 
+#for a local copy
+
+#this workflow uses scout's built-in policies, adjusted by policies.json. The built-in No copyleft licenses 
+#policy flags every package under a GPL, LGPL, or MPL license, and Alpine packages in the hardened base image, 
+#such as libgcc, libstdc++, and alpine-baselayout-data, carry those licenses. Every image on this base fails 
+#it, so policies.json turns that policy off and the gate decides on vulnerabilites, attestations, and the base 
+#image. 
+
+#step pins docker/scout-action@v1.26.0, not @v1, vecause v1 tag points to release 1.20.4, which refuses 
+#command:policy without an organization input. The action passes policy-config through to scout even though 
+#its action.yml doesn't declare the input, so GitHub Actions may warn about an unexpected input on this step.
+
+#On a CI system other than GitHub Actions, the same gate is docker scout policy <image> --policy-config 
+#policies.json --exit-code, which exits with code 2 when a policy is not met.
+
+#sign: keyless by digest
+
+#sigstore/cosign-installer installs Cosign and verifies the release it downloads. cosign sign without --key ,
+#so signs keylessly:
+
+1- Cosign generates shorted lived key-pair in memory
+2- sends the job's OIDC token to sigstore's certificate authority, Fulcio, which issues a certificate for that
+ key. The certificate records who the token says the signer is: this workflow file, in this repository, on 
+ this ref.
+
+3- It signs the image digest, records the signature in sigstore's public transparency log, Rekor, and pushes the
+signature to the registry next to the image.
+
+#key is discarded when job ends, --yes accepts sigstore's prompt about recording the signature in a public 
+#log, which a ci job can't answer.
+
+signing "${IMAGE}@${DIGEST}" rather than a tag matters for the same reason as everywhere else: the signature
+covers that digest, and only that digest.
+
+#attest: a signed SBOM sbom and probvenance BuildKit made are stored in the image index, so this signature on 
+#the index digest covers them. They are not signed attestations in their own right, though, and tools that 
+#check attestations at deploy time, such as kyverno, look for in-tot attestations signed with Cosign. The 
+#attest the SBOM step has imagetools inspect extract the spdx sbom buildkit made, and cosign attest --type 
+#spdxjson wraps it in an in-toto statement with the predicate type https://spdx.dev/Document, signs it keylessly 
+#with the same workflow identity, and attaches it to the same digest.
+
+#verify step after it is a self-check. if the identity the workflow signs with ever drifts from the one your 
+#cluster expects, for exampe because someone renamed the file, the release fails here instead of in production.
+
+#Publish: tag the signed digest
+
+#docker buildx imagetools create adds the 1.0 tag to the image already in the registry, without rebuilding.
+# as the source is a single image index, the command makes an exact copy, so digest doesn't change, and signature
+#and attestations attached to that digest apply to 1.0 as well.
+
+#bump version when you cut the next release.
+
+A workflow that signs your releases is part of your supply chain too. Consider pinning each action to a full 
+commit SHA rather than a version tag, so a moved tag in someone else’s repository can’t change what runs with 
+your signing identity.
+
+
+#commit workflow and push it to main. Merging a pull request into main triggers it the same way.
+
+#i ran these steps and got an error, I will first list the steps I ran then explain the error and 
+#list the steps I took to fix it
+
+git add .github/workflows/release.yml policies.json
+git commit -m "Add the release workflow"
+git push origin main
+git run list --workflow release.yml --limit 1
+
+HTTP 404: workflow release.yml not found on the default branch (https://api.github.com/repos/omarnader456/DockerStudy/actions/workflows/release.yml)
+
+#how i fixed it
+
+#move .github/workflows to root of repository
+
+cd ~/<path to root of repo>
+
+mkdir -p .github/workflows
+
+git mv my-app/.github/workflows/release.yml .github/workflows/release.yml
+
+#i also needed to change image name and certificate identity in relase file because my repo on git hub had 
+#a different name that i forgot about
+
+env:
+  IMAGE:docker.io/<org>/my-app
+
+#then later
+
+--certificate-identity "https://github.com/<org>/<repo>/.github/workflows/release.yml@refs/heads/main"
+
+#also build context fix because my-app different dir than relase file
+
+in build stage add context and file
+
+with:
+  context: ./my-app
+  file: ./my-app/Dockerfile
+
+#also docker scout config path fixed
+
+policy-config: my-app/policies.json
+
+#then i added the release file from the repo root dir
+
+git add .github/workflows/release.yml
+
+#and committed and pushed to remote github repo
+
+git commit -m "fix github actions release workflows"
+git push origin main
+
+#check with 
+gh workflow list
+
+#output
+
+omarm@pop-os:~/dockerstudy$ gh workflow list
+NAME     STATE   ID
+release  active  463624533
+
+now I did this command
+
+gh run list --workflow release.yml --limit 1
+
+#output
+
+omarm@pop-os:~/dockerstudy$ gh run list --workflow release.yml --limit 1
+STATUS  TITLE                                WORKFLOW  BRANCH  EVENT  ID           ELAPSED  AGE
+X       Fix GitHub Actions release workflow  release   main    push   51013952390  59s      about 1 minute ago
+
+
+#we can check the failure of the github actions workflow with
+gh run view <run id> --log-failed
+
+#to get table from docker tutorial run
+
+docker scout policy docker.io/org/my-app<version-hash> --policy-config ~/<path>/policies.json --exit-code
+
+# i got an error that my supply chain attestations were not verified. The tutorial only had
+#an error for having fixable critical or high vulnerabilites; i used a different version than tutorial
+
+#how I fixed it
+
+I had a cosign certification error because the expected san value was
+https://github.com/omarnader456/DockerStudy/my-app/.github/workflows/release.yml@refs/heads/main
+
+what the actual value was 
+https://github.com/omarnader456/DockerStudy/.github/workflows/release.yml@refs/heads/main
+
+#expected by my configuration 
+DockerStudy/my-app/.github/workflows/release.yml
+
+#actual signing identity
+DockerStudy/.github/workflows/release.yml
+
+#the solution was to edit the release file and jsut remove the my-app dir after DockerStudy
+
+#it is important to note that cosign found the correct repository-root workflow identity. Verification failed 
+#because the configured expected identity was different.
+
+#my docker policy evaluation failed because of a missing supply chain attestation
+#the https://slsa.dev/provenance/v1 was missing
+#scout couldn't find that SLSA provenance attestation for the image
+
+#now i tested the fix after committing and pushing the change and of course gh run list --workflow release.yml 
+#--limit 3 command used
+
+check with
+
+gh run view --log-failed
+
+and can watch it with
+
+fh run watch
+
+#now i can inspect the image with
+docker buildx imagetools inspect docker.io/omarnader456/my-app:1.0
+
+#and evaluating the published image
+
+docker scout policy docker.io/omarnader456/my-app:1.0 --policy-config ./my-app/policies.json --exit-code
+
+#also make sure to test with same version with correct digest, can do this with
+
+docker buildx imagetools inspect docker.io/omarnader456/my-app:1.0 
+#then copy digest and use it in  policy command instead of tag
+
+#i did this and all tests passed
+
+#when using tag i added registry:// to the image to make sure it takes the one on docker hub
+
+#the tutorial differed to my approach becuase they had vulnerabilites and so they updated express to a new 
+#version then committed everything
+# before doing run list again
+
+#also to ensure the pipeline actually stopped signing from going through if a policy failed, the tutorial checked with
+
+cosign verify docker.io/org/my-app@sha256:<hash>
+
+#also to ensure image not pushed to docker hub (workflow correctly stopped this when error occurred)
+
+docker buildx imagetools inspect docker.io/org/my-app:1.1
+
+#tutorial used version tag 1.1
+
+#also unsigned image in registry is harmless so long as whatever is used to deploy an image requires
+#a signature. 
+
+If you’d rather a failing image never reach the registry at all, build into the runner’s containerd image 
+store, gate the local image, and push only after it passes. Also, still need to push before signing, because 
+the signature is stored in the registry next to the digest it covers.
+
+#tutorial updates express and commtis lock file and pushes to repo, then runs list
+npm install express@4.22.3
+git commit -am "update express to 4.22.3"
+git push origin main
+gh run list --workflow release.yml --limit 1
+
+#the tutorial then checks the result from outside the pipeline, using nothing but the image reference and the
+#expected identity
+
+#the digest was obtained with
+docker buildx imagetools inspect docker.io/org/my-app:1.1 
+
+#then the second manifest, with the attestattion-manifest reference type, holds the SBOM and provenance for 
+#the linux/amd64 image. The index digest, sha256:<hash>, is the same one the build step pushed as sha-<...>, 
+#because publishing copied it rather than rebuilding 
+
+#verifying the digets against release workflow identity
+
+cosign verify docker.io/myorg/my-app@sha256:4f7c9e691546946bebacce3f32f6b78b49ee74d60f918976ee6c4682e8d99dc2 
+--certificate-identity $IDENTITY --certificate-oidc-issuer $ISSUER
+
+I also changed IDENTITY to have DockerSudy but not my-app
+
+#cosign checked for three things: the signature covers this digest, the transparency log has a record of it,
+# and the certificate chains to sigstore's certificate authority and names the identity and issuer yuo asked for.
+# no public key needed because the certificate is the key's credential.
+
+#checking what the identity check gives you, ask for signature from a different branch. Example, a  workflow 
+#run on dev, or someone's fork, signs with a different identity
+
+cosign verify docker.io/myorg/my-app@sha256:4f7c9e691546946bebacce3f32f6b78b49ee74d60f918976ee6c4682e8d99dc2 
+--certificate-identity https://github.com/myorg/my-app/.github/workflows/release.yml@refs/heads/dev 
+--certificate-oidc-issuer $ISSUER
+
+#signature is valid, but not from the identity you required, so verification fails. Error also reveals to you 
+#the identity the certificate actually carries, which is a handy way to find the exact string when you write a 
+#verification policy
+
+#understand signing identity
+
+#certificate behind each signature identifies certificate identity and OIDC issuer, which anything used to verify 
+#your images, including an admission policy, has to match both:
+
+Certificate identity 	https://github.com/myorg/my-app/.github/workflows/release.yml@refs/heads/main
+OIDC issuer 	https://token.actions.githubusercontent.com
+
+#issuer says GitHub actions vouched for the signer . Identity says wwhich workflow: the repository, the path of
+#the workflow file, and the Git ref the run was triggered on. Fucio copies them from the OIDC token GitHub issues
+#to the job, so a job can't choose its own.
+
+#that makes identity sensitive to changes you might not think of as security changes:
+
+#renaming or moving the workflow file changes the path, and so the identity
+
+#Triggering on a tag instead of a branch gives ..release.yml@refs/tags/v1.1, a different identity per release. 
+#If you release from tags, verify with --certificate-identity-regexp and a tightly anchored pattern rather 
+#than a fixed string
+
+#Moving the steps into a ereusable workflow makes the certificate name the reusable workflow's file, not the 
+#callers's
+
+#Running from a fork or another  branch produces a different identity, as the failed verification above showed
+
+Each of these is a deliberate change for whoever maintains the verification policy, which is the point: only 
+one workflow on one branch produces signatures that verify.
+
+
+A valid signature proves that this release workflow, running on main, signed this exact digest, and that the 
+digest passed your policy gate on the way, because the workflow can’t reach the sign step otherwise. It 
+doesn’t prove the code is good. Anyone who can push to main can get a commit signed, so protect the branch 
+with required reviews and status checks. The gate is also only as strict as the policies it evaluates, and 
+only as current as the vulnerability data at build time. A CVE disclosed next week won’t unsign this image.
+
+
+Signatures from Sigstore’s public instance are recorded in a public transparency log. The certificate includes 
+your repository name, workflow path, ref, and commit SHA, so a private repository’s names become public. If 
+that’s a problem, look at running a private Sigstore deployment, or at key-based signing
+
+#last thing needed is to make sure these notes dont affect the image and cuase rebuild and cosign signing and 
+#trigger workflow. need to edit release file so that adding notes doesn't trigger pipeline because my notes 
+#and elarning and pipeline and app are all in the same repo 
+
+#basically any push to main triggers the pipeline
+
+in release.yml edit  on->push->branches and add paths
+
+on:
+  push:
+    branch: [main]
+    paths:
+      - 'my-app/**'
+      - '.github/workflows/release.yml'
+
+#basically trigger pipeline when only pushing anything in my-app  dir or .github/workflows/release.yml file
+
+#my notes not in any of those places, my notes are in the dockerstudy dir
+
+#now i need to test his before commit my notes 
+
+git staus
+ 
+git add .github/workflows/release.yml
+
+git commit -m "only trigger release on app changes"
+
+git push origin main
+
+#this push should trigger release workflow because release file changed, and is included in path that triggers 
+#pipeline
+
+#the next commit for notes should not trigger release 
+
+list recent execution of release workflow
+gh run list --workflow release.yml --limit 3
+
+inspect latest run
+gh run view view --log-failed
+
+#can also watch it
+gh run watch
+
+#after this and workflow works the test will eb to commit notes and check 
+gh run list --workflow release.yml --limit 1
+
+#latest workflow run should have the same run ID as before the notes were committed
+
+#this confirms notes only commit had no effect and did not trigger a release
+
+can also verify docker image
+
+docker buildx imagetools inspect docker.io/omarnader456/my-app:1.0
+
+#i think adding registry:// prefix if local image is used
+
+#record digest befiore and after push if the same then test passed.
+
+ 
