@@ -98,7 +98,7 @@ jobs:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: >
           cosign verify "${IMAGE}@${DIGEST}"
-          --certificate-identity "https://github.com/omarnader456/DockerStudy/my-app/.github/workflows/release.yml@refs/heads/main"
+          --certificate-identity "https://github.com/omarnader456/DockerStudy/.github/workflows/release.yml@refs/heads/main"
           --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
 
       # 5. Publish: point the release tag at the signed digest
