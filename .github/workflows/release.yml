@@ -47,6 +47,8 @@ jobs:
         id: build
         uses: docker/build-push-action@v7
         with:
+          context: ./my-app
+          file: ./my-app/Dockerfile
           push: true
           sbom: true
           provenance: mode=max
@@ -68,7 +70,7 @@ jobs:
         with:
           command: policy
           image: registry://${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
-          policy-config: policies.json
+          policy-config: my-app/policies.json
           exit-code: true
 
       # 4. Sign the digest with the workflow's OIDC identity
@@ -96,7 +98,7 @@ jobs:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: >
           cosign verify "${IMAGE}@${DIGEST}"
-          --certificate-identity "https://github.com/omarnader456/my-app/.github/workflows/release.yml@refs/heads/main"
+          --certificate-identity "https://github.com/omarnader456/DockerStudy/my-app/.github/workflows/release.yml@refs/heads/main"
           --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
 
       # 5. Publish: point the release tag at the signed digest
