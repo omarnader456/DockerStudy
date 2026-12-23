@@ -1,0 +1,348 @@
+only run trusted images in production
+
+#if hot fix of my-app is released, and the production deployment points at it. Cluster would pull and run it. 
+#Nothing in kubernetes asks if the image was signed, or by whom. Images that none checks can't protect anything
+
+#admission is the place to check. any request to change a pod passes through the kubernetes API server, and 
+#the API server can hand the request to an admission controller before anything is stored or scheduled. 
+#Kyverno ia a policy engine that runs as one. Will be installing it and writing for production namespace to 
+#admit org/my-app when:
+
+- image referenced by digest, not by tag
+- signed with keyless cosign by release workflow, release.yml on main, and nobody else
+- carries an SBOM attestation signed by that same workflow
+
+#test from both sides: a release image gets in, an unsigned image and an image signed from another branch are both
+#refused
+
+- the guide about cluster side: checking evidence that already exists.
+
+#need to have
+- kubernetes cluster with admin rights (local is fine)
+- kubectl and Helm
+- image repo with image signed by Cosign workflow. 
+
+cluster needs to reach Docker Hub and Sigstore's public services (rekor.sigstore.dev and the Sigstore TUF mirror),
+because kyverno fetches signatures and checks certificates at admission time.
+
+#What release workflow publishes
+
+#policy can only check evidence that exists, so start with what release workflow leaves in registry. 
+#it runs on main, builds and pushes the image with docker/build-push-action, and signs the image digest with keyless
+#cosign. Every signature it makes carries this identity:
+
+Certificate identity: https://github.com/myorg/my-app/.github/workflows/release.yml@refs/heads/main
+OIDC issuer:          https://token.actions.githubusercontent.com
+
+
+#identity names repository, the workflow file, and the branch it ran on. Same workflow run from a dev branch, 
+#or from a fork, produces a different identity, and that difference is what the policy keys on.
+
+#The build also generates an SBOM and provenance with SBOM: true and provenance: mode=max.
+#BuildKit stores these in the image index as attestation manifests. They're covered by the signature on the 
+#index digest, but they aren't signed attestations in their own right, and kyverno's attestationcheck looks for
+#in-tot attestations signed with Cosign. To give the policy something to check, the workflow publishes the
+#SBOM a second time with cosign attest, right after the signing step:
+
+- name: Sign the image
+  env:
+    DIGEST: ${{ steps.build.outputs.digest }}
+  run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+- name: Attest the SBOM
+  env:
+    DIGEST: ${{ steps.build.output.digest }}
+  run: |
+    docker buildx imagetools inspect "${IMAGE}@${DIGEST}" \
+      --format '{{ json .SBOM.SPDX }}' > sbom.spdx.json 
+    cosign attest --yes --type spdxjson \
+      --predicate sbom.spdx.json "${IMAGE}@${DIGEST}"
+
+#imagetools inspect pulls the SPDX SBOM that BuildKit generated, and cosign attest wraps it in an in-tot 
+#statement with predicate type https://spdx.dev/Document, signs it keylessly with the same workflow identity, and
+#attaches it to the digest. Release 1.1 (mine was 1.0) of org/my-app was built this way, at sha256:<digest>
+
+install kyverno
+kyverno with its helm chart into its own namespace. Kyverno must not share a namespace with other workloads
+
+helm repo add kyverno https://kyverno.github.io/kyverno/
+helm repo update
+helm install kyverno kyverno/kyverno -n kyverno --create-namespace
+kubectl get pods -n kyverno
+
+#i did things a little different with these commands instead
+
+//first start cluster with docker driver
+minikube start --driver=docker
+//then checked with
+kubectl get nodes
+//status should be ready
+//check if helm installed
+heml version
+\\if not installed download and run install script, make sure to give logged in user r/w/x permission
+curl -fsSL -o get_helm.sh https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-4
+chmod 700 get_helm.sh
+./get_helm.sh
+helm version 
+\\add kyverno helm repository
+helm repo add kyverno https://kyverno.github.io/kyverno/
+//update
+helm repo update
+//install kyverno
+helm install kyverno kyverno/kyverno \
+--version 3.10.0 \
+-n kyverno \
+--create-namespcae 
+
+//verify installation with kubectl get pods -n kyverno
+//check kubernetes recognizes ImageValidatingPolicy resource type
+kubectl get crd imagevalidatingpolicies.policies.kyverno.io
+
+#one admission controller replica is fine on laptop. in real cluster, run atleast two because image policy 
+#that fails closed blocks every pod in its scope while the controller is down.
+
+#legacy policy types depricated. older kyverno example verify images with clusterpolicy and a verifyImages 
+#rule. Kyverno 1.19 deprecates ClusterPolicy, and plans to remove it in 1.20. This guide uses its replacement, 
+#ImageValidatingPolicy, a CEL-based policy type built for signature and attestation checks.
+
+#create namespace the policy protects:
+kubectl create namespace production
+
+//create file require-signed-my-app.yaml:
+
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+metadata:
+  name: require-signed-my-app
+spec:
+  validationActions: [Deny]
+  webhookConfiguration:
+    timeoutSeconds: 30
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersion: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: production
+  matchImageReferences:
+    - glob: "docker.io/org/my-app:*"
+    - glob: "docker.io/org/my-app@*"
+  validationConfigurations:
+    mutateDigest: false
+  attestors:
+    - name: releaseWorkflow
+      cosign:
+        keyless:
+          identities:
+            - subject: https://github.com/org/my-app/.github/workflows/release.yml@refs/heads/main
+              issuer: https://token.actions.githubusercontent.com
+        ctlog:
+          url: https://rekor.sigstore.dev
+  attestations: 
+    - name: sbom
+      intoto:
+        type: https://spdx.dev/Document
+  validations:
+    - expression: >-
+        images.containers.all(image, image.contains('@sha256:'))
+      message: image must be referenced by digest, not by tag
+    - expression: >-
+        image.contains.map(image, verifyImageSignatures(image, attestations.sbom, [attestors.releaseWorkflow])).all(e, e > 0)
+      message: image must be signed by the org/my-app release workflow on main
+    - expression: >-
+        images.containers.map(image, verifyAttestationSignatures(image, attestations.sbom, [ attestors.releaseWorkflow])).all(e, e > 0)
+      message: image must carrynan SBOM attestation signed by the release workflow
+
+- validationActions: [Deny] makes a failed check reject the request. ImageValidatingPolicy equivalent of 
+Enforce in older policy types. [Audit] admits the request and records the failure instead; policy rolled out 
+usign Audit
+
+- matchConstraints decides which requests the policy sees: pods created or updated in the namespace labeled 
+kubernetes.io/metadata.name: production. Kubernetes sets that label on every namespace, and nobody can change 
+it. You only write the rule for pods. Kyverno generates the matching rules for Deployments, statefulSets, 
+Jobs, and the other pod controllers, so a bad Deployment is refused when you create it, rather than leaving a 
+ReplicaSet that can never start a pod
+
+-matchImageReferences narrow it to images in your repository, by tag or by digest. Other images in production
+aren't checked by this policy.
+
+-mutateDigest: false stops kyverno from rewriting tags to digest on the way in, so the manifest in Git says 
+exactly what runs. Kyverno's verifyDigest setting, on by default, then refuses a tag before any validation 
+runs, with image docker.io/org/my-app:hotfix does not have a digest. The first validation syas the same thing 
+in your own words, and only takes over if you turn varifyDugest off.
+
+-attestors defines who you trust. A keyless attestor carries no key at all. Kyverno accepts a signature only if
+its Sigstore certificate names this exact subject and issuer, and the transparency log at ctlog.url has a record of
+it. Both values are copied verbatim from the release workflow's identity.
+
+-attestations names the attestation to look for by its predicate type, htpps://spdx.dev/Document, which is 
+what cosign attest --type spdxjson produces.
+
+-validations are CEL expressions that must all be true. verifyImageSignatures returns how many of the listed
+attestors verified a signature on the image, so e > 0 means "at least one". The attestation check passes the 
+same attestor, so an SBOM signed by anyone else doesn't count.
+
+#apply policy, and wait for kyverno to report it ready. it configures its admission webhook for the policy 
+#before it does:
+
+//first verify cluster is running
+kubectl config current-context
+
+// then check if it is stopped 
+
+minikube status
+
+//start minikube cluster
+minikube start
+
+//after starting minikube cluster check nodes with
+kubectl get nodes
+
+//check if kyverno controller present by checking pods
+kubectl get pods -n kyverno
+
+// now check that production and kyverno namespaces exist
+
+kubectl get namespaces
+
+//list existing ImageValidatingPolicy resource if it exists
+kubectl get ivpol
+
+#everythign for me worked, could also check if minikube doesnt work by checking docker to see if it is running
+docker info
+\\if unavailable use systemctl to start service
+systemctl status docker
+sudo systemctl start docker
+
+\\now retry 
+minikube start
+\\check probelsm with
+minikube logs --problems
+
+# now continuing to apply kyverno policy
+
+\\apply kyverno policy
+kubectl apply -f require-signed-my-app.yaml 
+
+//check with
+kubectl get ivpol require-signed-my-app
+
+//to see current policy stored in kubernetes, run
+kubectl get ivpol require-signed-my-app -o yaml
+
+//create production namespace if not already there
+kubectl create namespace production 
+
+//check namespace with
+kubectl get namespace production
+
+//check deployments with
+kubectl get deployments --namespace production
+
+//deploy release (mine version 1.0)
+
+kubectl create deployment my-app -n production --image=docker.io/org/my-app@sha256:<digest> 
+
+//mske sure you now digest use
+docker buildx imagetools inspect org/my-app:1.0 
+
+\\check pods in production
+kubectl get pods -n production
+
+\\check if kyverno admitted pod
+kubectl get events -n production --sort-by=.metadata.creationTimestamp
+
+\\in case of errors check kyverno version
+helm list -n kyverno
+
+\\check deployments in kyverno namespace
+kubectl get deployments -n kyverno
+
+\\diagnostics also can be done by attempting to create pod directly and submitting it to kubernetes API server:
+
+kubectl run trusted-test \
+ -n production \
+ --image=docker.io/omarnader456/my-app@sha256:<digest>  \
+ --restart=Never
+
+//inspect kyverno admission-controller logs
+kubectl logs -n kyverno \
+deployment/kyverno-addmission-controller \
+--since=10m
+
+\\ after since=10m optionsally pipe result to grep command and filter like 
+<commadn for logs adm control> | grep -i -E 'error|require-signed-my-app|container'
+
+\\inspect policy status with
+kubectl describe ivpol require-signed-my-app
+
+# everything worked so now i just check the pod is there with
+
+kubectl get pods -n production
+
+// look at pod events with 
+kubectl describe pod my-app-<hash> -n production
+
+//verify kyverno's policy reports
+
+kubectl get policyreports -n production
+
+\\now check rollout status
+kubectl rollout status deployment/my-app -n production
+
+Before the API server stored the Deployment, Kyverno fetched the signature for that digest from Docker Hub, 
+checked that its certificate named release.yml@refs/heads/main and GitHub’s issuer, confirmed the transparency 
+log entry, and then did the same for the SBOM attestation. The first request for an image is the slowest. 
+Kyverno caches successful verifications, by default for an hour.
+
+#try unsigned image
+
+#make new image by tag and push to docker hub then try to deploy it 
+<success would be failure to declare deployment>
+
+docker buildx build \
+--push \
+--provenance=false \
+--sbom=false \
+-t docker.io/omarnader456/my-app:1.3 .
+
+docker buildx build (builds a docker image)
+--push (pushes the image to Docker Hub)
+--provenance=false (Disables provenance attestations)
+--sbom=false (Disables SBOM attestations)
+-t docker.io/omarnader456/my-app:1.3 . (uses the current directory as the build context)
+
+#very importnant to also not sign with cosign or add attestation with cosign (attestation of signed SBOM) Also 
+#dont make application changes and push because github actions workflow could otherwise create another signed 
+#release
+
+#original signed 1.0 image unaffected because we are pushing an image under different tag
+
+// now docker buildx iamgetools to find out digest of 1.3 tag
+docker buildx imagetools inspect docker.io/omarnader456/my-app:1.3 
+
+//now try creating deployment with tag 1.3 hash 
+kubectl create deployment my-app-hotfix -n production \
+--image=docker.io/omarnader456/my-app@sha256:<digest for tag 1.3>
+
+//view the deployments for production hotfix is not there (kyverno did not create that deployment)
+kubectl get deployments -n production
+
+//view events with
+kubectl get events -n production --sort-by=.metadata.creationTimestamp
+
+//view namespace policty reports
+kubectl get policyreport -n production -o wide
+
+#Every FAIL is a workflow that DENY would have refused. kyverno reports each workload at each level:
+#the deployment, its replicaset, and its pod. 
+
+#you can change the action of validationActions from [DENY] to {AUDIT] to monitor this image policy before 
+#deployment; this option reports violations in Policy file without stopping (denying). There is also [Warn], 
+#which admits requests and returns failure to kubectl as a warning; useful when you want the people deploying
+#to see what is coming before it is enforced.
+
+

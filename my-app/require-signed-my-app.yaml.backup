@@ -1,0 +1,50 @@
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+
+metadata:
+  name: require-signed-my-app
+
+spec:
+  validationActions:
+    - Deny
+
+  failurePolicy: Fail
+  
+  evaluation:
+    background:
+      enabled: false
+
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: production
+
+    resourceRules:
+      - apiGroups:
+          - apps
+        apiVersions:
+          - v1
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - deployments
+
+  matchImageReferences:
+    - glob: "docker.io/omarnader456/my-app*"
+
+  attestors:
+    - name: cosign
+      cosign:
+        key:
+          data:  |
+            -----BEGIN PUBLIC KEY-----
+            MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVymdwp+YIsIZ+DhHcik19+Eudx9f
+            sDsZ0WByipQKdiQQypj6a6DHzLtFnMjd/XUCUg6+p2ZmnlN5iGaYF8W1Qg==
+            -----END PUBLIC KEY-----
+
+  validations:
+    - expression: >-
+        images.containers.map(image,
+        verifyImageSignatures(image, [attestors.cosign])).all(e, e > 0)
+      message: "Image signature verification failed: image is not signed by a trusted key"

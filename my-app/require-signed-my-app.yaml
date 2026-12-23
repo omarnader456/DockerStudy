@@ -5,46 +5,56 @@ metadata:
   name: require-signed-my-app
 
 spec:
-  validationActions:
-    - Deny
+  validationActions: [Deny]
 
-  failurePolicy: Fail
-  
-  evaluation:
-    background:
-      enabled: false
+  webhookConfiguration:
+    timeoutSeconds: 30
 
   matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+
     namespaceSelector:
       matchLabels:
         kubernetes.io/metadata.name: production
 
-    resourceRules:
-      - apiGroups:
-          - apps
-        apiVersions:
-          - v1
-        operations:
-          - CREATE
-          - UPDATE
-        resources:
-          - deployments
-
   matchImageReferences:
-    - glob: "docker.io/omarnader456/my-app*"
+    - glob: "docker.io/omarnader456/my-app:*"
+    - glob: "docker.io/omarnader456/my-app@*"
+
+  validationConfigurations:
+    mutateDigest: false
 
   attestors:
-    - name: cosign
+    - name: releaseWorkflow
       cosign:
-        key:
-          data:  |
-            -----BEGIN PUBLIC KEY-----
-            MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVymdwp+YIsIZ+DhHcik19+Eudx9f
-            sDsZ0WByipQKdiQQypj6a6DHzLtFnMjd/XUCUg6+p2ZmnlN5iGaYF8W1Qg==
-            -----END PUBLIC KEY-----
+        keyless:
+          identities:
+            - subject: https://github.com/omarnader456/DockerStudy/.github/workflows/release.yml@refs/heads/main
+              issuer: https://token.actions.githubusercontent.com
+
+        ctlog:
+          url: https://rekor.sigstore.dev
+
+  attestations:
+    - name: sbom
+      intoto:
+        type: https://spdx.dev/Document
 
   validations:
     - expression: >-
-        images.containers.map(image,
-        verifyImageSignatures(image, [attestors.cosign])).all(e, e > 0)
-      message: "Image signature verification failed: image is not signed by a trusted key"
+        images.containers.all(image, image.contains('@sha256:'))
+      message: image must be referenced by digest, not by tag
+
+    - expression: >-
+        images.containers.map(image, verifyImageSignatures(image,
+        [attestors.releaseWorkflow])).all(e, e > 0)
+      message: image must be signed by the DockerStudy release workflow on main
+
+    - expression: >-
+        images.containers.map(image, verifyAttestationSignatures(image,
+        attestations.sbom, [attestors.releaseWorkflow])).all(e, e > 0)
+      message: image must carry an SBOM attestation signed by the release workflow

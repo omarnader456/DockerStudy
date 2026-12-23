@@ -85,3 +85,8 @@ https://kyverno.io/docs/guides/migration-to-cel/
 https://docs.docker.com/learn/content/build-a-trusted-delivery-pipeline/?path=secure-your-software-supply-chain
 
 
+##Lesson 9.8
+
+https://docs.docker.com/learn/content/only-run-trusted-images-in-production/?path=secure-your-software-supply-chain
+
+
