@@ -1,0 +1,1028 @@
+#Secure Backstage application with Docker hardened Images
+
+#modified a bit because of paywall
+
+#use Community hardened images because docker provides it without paid subscription. Also, for simple firewall 
+#variant, no need to pay, because managed customization, repository mirroring and certain compliance features 
+#require paid plans
+
+#Backstage is an open-source platform originally developed by spotify for building internal developer portals.
+
+#engineers can
+-manage microservices and apis
+-manage software catalog
+-manage infrastructure
+-manage technical documentation
+-manage software templates
+-manage kubernetes integration
+-manage internal developer tooling
+
+\\checks before starting
+docker --version
+docker buildx version
+docker info
+docker system df
+
+\\check free system resources
+free -h
+df -h
+nproc
+
+
+\\authenticate to docker hub and dhi
+docker login
+docker login dhi.io
+
+\\check able to access variants 
+docker pull dhi.io/node:24-alpine3.23
+docker pull dhi.io/node:24-alpine3.23-dev
+docker pull dhi.io/node:24-alpine3.23-sfw-dev
+
+\\i will integrate his tutorial with github actions workflow\\in root directory of git repo i wil make new 
+\\directory for this excercise
+
+mkdir -p labs/backstage-bootstrap
+
+//new dockerfile
+
+nano labs/backstage-bootstrap/Dockerfile
+
+FROM node:24-trixie-slim
+
+USER root
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        git \
+        curl \
+        ca-certificates \
+        python3 \
+        make \
+        g++ \
+        libsqlite3-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN npm install -g corepack && \
+    corepack enable
+
+ENV PYTHON=/usr/bin/python3
+
+WORKDIR /workspace
+
+CMD ["bash"]
+
+#FROM node:24-trixie-slim starts an offical lightweight Node.js 24 base image built on Debian 13 (trixie).
+#the slim tag strips out non-essential packages to keep the image size small
+
+#USER root sets the active user to root, so subsequent apt-get and global npm commands have admin permission
+#to install system packages
+
+#RUN apt-get update && apt-get install <args> updates then installs system dependencies
+
+#--no-install-recommends and rm -rf /var/lib/apt/lists/* is best practise to prevent unnecessary packages
+#and cached package lists from bloating final image size
+
+#RUN npm install -g corepack && corepack enable used to install and activate Corepack, Node's built-in tool for
+#managing package managers like Yarn and pnpm without needing to install them manually
+
+#ENV PYTHON=/usr/bin/python3 sets an environment variable pointing to the Python 3 binary so build tools 
+#automatically know which python executable to use during compilation
+
+#WORKDIR /workspace sets /workspace as the default directory inside the container (creating it if it doesn't 
+#exist). Commands runs later will execute from here.
+
+#CMD ["bash"] defines default command when the container starts. opens an interactive bash shell instead of 
+#running a specific web sserver, making the image ideal as a dev container or CI runner. 
+
+\\build custom development image <from root directory>
+
+docker build -t backstage-bootstrap:1.0 \ 
+       ./labs/backstage-bootstrap 
+
+//check image exists
+docker image ls backstage-bootstrap
+
+//test it with
+docker run --rm backstage-bootstrap:1.0 node --version
+
+#also can test for python3 and g++ similarly to the node --version test
+
+\\ generating backstage application inside container
+
+\\start custom development container (from repo root)
+
+docker run --rm -it \
+--user "$(id -u):$(id -g)" \
+-e HOME=/tmp \
+-e COREPACK_HOME=/tmp/corepack \
+--mount type=bind,source="$(pwd)/labs", target=/workspace \
+--workdir /workspace \
+backstage-bootstrap:1.0 
+
+
+#--rm automatically removes the container when it exits
+#-it provides an interactive terminal
+#--user creates files owned by your host user instead of root
+#HOME=/tmp provides a writable home directory 
+#COREPACK_HOME stores package manager downloads inside the container
+# --mount type=bind shares your host directory with the container
+#--workdir determines the initial working directory
+
+#./labs/ dir on my local machine shared with /workspace sir in the container. This allows file changes to persist
+#on my host machine, while development tools remain isnide the container
+
+#creating the application 
+
+//inside container, execute 
+
+npx @backstage/create-app@latest --skip-install 
+
+//when asked to enter name use backstage-lab
+
+//in container go to 
+cd /workspace/backstage-lab
+
+//prepare dependency lock file
+
+YARN_ENABLE_GLOABL_CACHE=true \
+yarn install --mode=update-lockfile
+
+# update-lockfile mode resolves and updates dependency information without fully linking and building all the 
+#packages
+
+#this prepares yarn.lock for the subsequent reproducible Docker build
+
+//check files
+ls -la
+
+//exit container
+
+exit
+
+#--rm removes the container when we exit interactive terminal. However, the generated application remains on
+#your host through the bind mount
+
+cd labs/backstage-lab
+ls -la
+
+#so basically the backstage app is ready without actually ever needing to install Node.js, Yarn or the 
+#compilation environment on the host operating system
+
+#Create one Dockerfile for entire tutorial
+
+#one large parameterized, multi-stage Dockerfile for the whole tutorial
+
+#this is preferable because we can build all the different images for the tutoiral by changing build arguments and
+#targets
+
+#two important Docker features
+-ARG instructions used to select base images
+- --target used to select a particular stage
+
+// in labs/backstage-lab
+
+nano .dockerignore
+
+#i just added **/node_modules, .env*, dist-types, and **/dist
+
+//make sure directories expected by Dockerfile exist
+
+mkdir -p plugins .yarn
+touch plugins/.gitkeep  .yarn/.gitkeep
+
+//creating multi stage Dockerfile
+nano Dockerfile
+
+# syntax=docker/dockerfile:1
+
+ARG BUILD_IMAGE=node:24-trixie-slim
+ARG RUNTIME_IMAGE=dhi.io/node:24-alpine3.23
+
+
+# Stage 1: Compilation environment
+
+FROM ${BUILD_IMAGE} AS toolchain
+
+USER root
+
+ENV PYTHON=/usr/bin/python3
+ENV HOME=/home/node
+
+RUN if command -v apk >/dev/null 2>&1; then \
+        apk add --no-cache \
+            python3 \
+            g++ \
+            make \
+            sqlite-dev \
+            git; \
+    else \
+        apt-get update && \
+        apt-get install -y --no-install-recommends \
+            python3 \
+            g++ \
+            make \
+            libsqlite3-dev \
+            git && \
+        rm -rf /var/lib/apt/lists/* && \
+        npm install -g corepack && \
+        corepack enable; \
+    fi
+
+RUN mkdir -p /app /home/node && \
+    chown 1000:1000 /app /home/node
+
+WORKDIR /app
+
+USER 1000:1000
+
+
+# Stage 2: Build the application
+
+FROM toolchain AS build
+
+COPY --chown=1000:1000 . .
+
+RUN yarn install --immutable
+
+RUN yarn tsc
+
+RUN yarn --cwd packages/backend build
+
+
+# Stage 3: Install production dependencies
+
+FROM toolchain AS production
+
+COPY --from=build --chown=1000:1000 \
+    /app/.yarn ./.yarn
+
+COPY --from=build --chown=1000:1000 \
+    /app/.yarnrc.yml \
+    /app/package.json \
+    /app/backstage.json \
+    /app/yarn.lock ./
+
+COPY --from=build --chown=1000:1000 \
+    /app/packages/backend/dist/skeleton.tar.gz ./
+
+RUN tar -xzf skeleton.tar.gz && \
+    rm skeleton.tar.gz
+
+RUN yarn workspaces focus --all --production
+
+COPY --from=build --chown=1000:1000 \
+    /app/packages/backend/dist/bundle.tar.gz ./
+
+RUN tar -xzf bundle.tar.gz && \
+    rm bundle.tar.gz
+
+COPY --from=build --chown=1000:1000 \
+    /app/examples ./examples
+
+COPY --from=build --chown=1000:1000 \
+    /app/app-config.yaml ./
+
+ENV NODE_ENV=production
+
+EXPOSE 7007
+
+CMD ["node", "packages/backend", "--config", "app-config.yaml"]
+
+
+# Stage 4: Prepare minimal runtime files
+
+FROM production AS runtime-files
+
+USER root
+
+RUN mkdir -p /runtime/app /runtime/libs && \
+    cp -a /app/node_modules /runtime/app/ && \
+    cp -a /app/packages /runtime/app/ && \
+    cp -a /app/examples /runtime/app/ && \
+    cp -a /app/package.json /runtime/app/ && \
+    cp -a /app/app-config.yaml /runtime/app/ && \
+    if [ -d /app/plugins ]; then \
+        cp -a /app/plugins /runtime/app/; \
+    fi && \
+    cp -L /usr/lib/libsqlite3.so.0 \
+        /runtime/libs/libsqlite3.so.0
+
+
+# Stage 5: Hardened production runtime
+
+FROM ${RUNTIME_IMAGE} AS hardened
+
+WORKDIR /app
+
+COPY --from=runtime-files --chown=1000:1000 \
+    /runtime/app/ /app/
+
+COPY --from=runtime-files \
+    /runtime/libs/libsqlite3.so.0 \
+    /usr/lib/libsqlite3.so.0
+
+ENV NODE_ENV=production
+
+USER 1000:1000
+
+EXPOSE 7007
+
+CMD ["node", "packages/backend", "--config", "app-config.yaml"]
+
+# #syntax=docker/dockerfile:1 line is a parser directive that instructs Docker BuildKit to use the latest stable
+#version of the external Dockerfile frontend image (docker/dockerfile:1) rather than the built-in parser 
+#bundled with your local Docker Engine
+
+## the stages
+
+#1) toolchain
+   # install development libraries, tools, and compilers
+#2) build
+   # install dependencies and compile the Backstage application 
+#3) production
+   # install only production dependencies and assemble the application
+   \\ stop with --target production to build first three tutorial variants
+
+#4) runtime-files
+    \\Extract the application and necessary native libraries
+#5) hardened 
+    \\Runt he application using a minimal hardened Node.js image
+
+#from toolchain as build and from toolchain as production both inherit the compilation environment
+
+#Final hardened stage inherits only the minimal DHI image, not the compilation environmnet
+
+#Docker steps
+
+//authenticate
+docker login
+docker login dhi.io
+
+// execution from labs/backstage-lab directory
+
+#original backstage image step 1
+docker build \
+    --target production \
+    --build-arg BUILD_IMAGE=node:24-trixie-slim \
+    --progress=plain \
+    -t backstage:init .
+
+#had problem with image build
+
+#first error was that some entries were in .dockerignore that were being ignored, so application Typescript 
+#source code from Docker build context was excluded.
+
+these dirs were affected
+packages/app/src/
+packages/backend/src/
+
+also plugins were excluded, so when 
+COPY --chown=1000:1000 . .
+was executed, none of those source files were copied into /app.
+
+#when subsequently running
+RUN yarn tsc
+#then TypeScript compiler reads tsconfig.json but cannot find any source files to compile
+
+#corrected .dockerignore
+
+.git
+**/.git
+.yarn/cache
+.yarn/install-state.gz
+node_modules
+**/node_modules
+dist
+**/dist
+dist-types
+*.local.yaml
+.env*
+
+//this version excluded generated files and unnecessary dependencies while retaining the actual application 
+//source code
+
+
+// the problem was I changed desgin from app being compiled outside of docker, to one compiled inside docker,
+//so needed to make sure plugins and package source files need to be removed from .dockerignore
+
+//verify source files exist with <in labs/backstage-lab directory>
+ls packages/app/src
+
+ls packages/backend/src
+
+//also search for TypeScript source files 
+
+find packages -type f \( -name "*.ts -o -name "*tsx"\)
+
+#if these commands display source files, then the backstage project was generated correctly
+
+//then rerun backstage image for step 1
+
+//then we do step 2 build 
+//docker hardened development image
+//step 2
+
+docker build \
+--target production \
+--build-arg BUILD_IMAGE=dhi.io/node:24-alpine3.23-dev \
+--progress=plain \
+-t backstage:dhi-dev .
+
+//step 3 socket firewall image
+
+docker build \
+--target production \
+--build-arg BUILD_IMAGE=dhi.io/node:24-alpine3.23-sfw-dev \
+--progress=plain \
+-t backstage:dhi-sfw-dev . 
+
+
+//step 4 miniaml hardened image(free alternative to tutorial)
+
+docker build \
+--target hardened \
+--build-arg BUILD_IMAGE=dhi.io/node:24-alpine3.23-sfw-dev \
+--build-arg RUNTIME_IMAGE=dhi.io/node:24-alpine3.23 \
+--progress=plain \
+-t backstage:dhi-local .
+
+//socket firewall development image provides build-time protection, while the minimal image supplies the final
+// runtime environment 
+
+//compare four images
+docker image ls backstage
+
+//run the final backstage container
+
+docker run -d \
+--name backstage-hardened \
+-p 127.0.0.1:7007:7007 \
+-e APP_CONFIG_app_baseUrl=http://localhost:7007 \
+-e APP_CONfIG_backend_baseUrl=http://localhost:7007 \
+-e APP_CONFIG_backend_cors_origin=http://localhost:7007 \
+-e APP_CONFIG_backend_database_client=better_sqlite3 \
+-e APP_CONFIG_backend_database_connection=':memory:' \
+-e APP_CONFIG_auth_providers_guest_dangerouslyAllowOutsideDevelopment=true \
+--read-only \
+--tmpfs /tmp \
+--cap-drop=ALL \
+--security-opt=no-new-privileges:true \
+backstage:dhi-local 
+
+\\check the logs with
+docker logs -f backstage-hardened
+
+//testing that container doesn't have a shell
+
+docker exec -it backstage-hardened sh
+
+#shuld be failed because sh executable file not found 
+\\test container user
+docker exec backstage backstage-hardened \
+node -e 'console.log(process.getuid())'
+#result is 1000
+
+//test sqlite native module
+docker run --rm \
+--entrypoint node \
+backstage:dhi-local \
+-e 'const r = require("node:module").createRequire("/app/packages/backend/package.json"); const DB = r("better-sqlite3"); const db = new DB(":memory:"); console.log(db.prepare("SELECT 1 AS ok").get());'
+
+//expected output should be { ok: 1 }
+//useful because it verifies that the native sqlite dependency can actually load and execute the minimal image
+
+#i will use github actions for applying cosign security and attestations and testing policy and also to upload to 
+docker hub, but I will use different repo than the one used for my-app
+
+//will be using same username and dockerhub token 
+
+//new github actions workflow
+
+nano .github/workflows/release-backstage.yml
+
+name: release-backstage
+
+on:
+  push:
+    branches: [main]
+    paths: 
+      - 'labs/backstage-lab/**'
+      - '.github/workflows/release-backstage.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env: 
+  IMAGE: docker.io/omarnader456/backstage-hardened
+  VERSION: "1.0"
+  IDENTITY: https://github.com/omarnader456/DockerStudy/.github/workflows/release-backstage.yml@refs/heads/main
+  ISSUER: https://token.actions.githubusercontent.com
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: check out the repository
+        uses: actions/checkout@v6
+      - name: log in to Docker Hub
+        uses: docker/login-action@v4
+        with: 
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: log in to Docker Hardened Images
+        uses: docker/login-action@v4
+        with: 
+          registry: dhi.io
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Tag the candidate with the commit
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: type=sha
+      #1. build, attest and push the candidate
+      - name: Build and push backstage
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: ./labs/backstage-lab
+          file: ./labs/backstage-lab/Dockerfile
+          target: hardened
+          platforms: linux/amd64
+          build-args: |
+            BUILD_IMAGE=dhi.io/node:24-alpine3.23-sfw-dev
+            RUNTIME_IMAGE=dhi.io/node:24-alpine3.23
+          push: true
+          sbom: true
+          provenance: mode=max
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta,outputs.labels }}
+      # 2. Analyze fixable vulnerabilities
+      - name: Analyze vulnerabilities
+        uses: docker/scout-action@v1.26.0
+        with: 
+          command: cves
+          image: registry://${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          only-severities: critical, high
+          only-fixed: true
+          exit-code: false
+      # 3. Enforce scout security policies
+      - name: Evaluate policy
+        uses: docker/scout-action@v1.26.0
+        with:
+          command: policy
+          image: registry://${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          policy-config: labs/backstage-lab/policies.json
+          exit-code: true
+      # 4. Install Cosign
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v4.1.2
+        with:
+          cosign-release: v3.1.3
+      # 5. Sign the immutable image digest
+      - name: sign the image
+        env: 
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+      # 6. Extract and sign the SBOM
+      - name: Attest the SBOM
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          docker buildx imagetools inspect "${IMAGE}@${DIGEST}" \
+            --format '{{ json .SBOM.SPDX }}' > bom.spdx.json
+
+          jq -e '.spdxVersion | startswith("SPDX-")' sbom.spdx.json 
+
+          cosign attest --yes --type spdxjson \
+            --predicate sbom.spdx.json "${IMAGE}@${DIGEST}"
+      # 7. Verify the image signature
+      - name: Verify the signature
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          cosign verify "${IMAGE}@${DIGEST}" \
+            --certificate-identity "${IDENTITY}" \
+            --certificate-oidc-issuer "${ISSUER}"
+
+      # 8. Verify the signed SBOM attestation
+      - name: Verify the SBOM attestation
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          cosign verify-attestation "${IMAGE}@${DIGEST}" \
+            --type spdxjson \
+            --certificate-identity "${IDENTITY}" \
+            --certificate-oidc-issuer "${ISSUER}"
+      
+      # 9. Publish the verified release
+
+      - name: Publish the release tag
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          docker buildx imagetools create \
+            --prefer-index=false \
+            --tag "${IMAGE}:${VERSION}" \
+            "${IMAGE}@${DIGEST}"
+          
+          echo "Released ${IMAGE}:${VERSION}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Image digest: ${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
+
+#name: release-backstage sets the display name of the workflow in the Github repository's Actions tab
+
+#Triggers (on:)
+#The on: block defines the events that willl cause the workflow to start. Two triggers uses:
+  - push: automatically runs the workflow when code is pushed to the repository, restricted by two filters:
+    - branches: [main]: only triggers when commits are pushed (or merged via PR) directly to the main branch
+    - paths: path filter. even if push happens to main, workflow only runs if atleast one modified file is
+             inside the labs/backstage-lab/ directory or is the workflow file itself 
+             (.github/workflows/release-backstage.yml). Other changes in repo don't trigger release workflow
+  - workflow_dispatch: Adds a "Run workflow" button is the GitHub UI under the Actions tab, allowing you to 
+  manually trigger this pipeline on demand without needing to push a commit.
+
+
+#Security Permissions (permission:)
+#restricts what the automatically generated GITHUB_TOKEN (and the workflow jobs) are allowed to do, principle of
+#least privilege:
+  - contents: read: grants read-only access to the repository's code and files so the workflow can check out 
+  the source code (via actions/checkout), but prevents it from pushing commits or modifying repo contents. - 
+  id-token: write: allows the workflow to request an OPENID COnnect (OIDC) JWT token from GitHub. this is 
+  commonly used for keyless authentication with cloud providers (like AWS, GCP, or AZURE) or for signing 
+  container images and generating build attestations (via sigstore/cosign or Docker Scout) without storing
+  long-lived static secrets.
+
+# Environment variables (env:) are accessible  across all steps in the workflow
+
+# IMAGE and VERSION: defines the target repository and tag where the final image will be psuhed
+# IDENTITY: specifies exact full path and branch reference of the GITHUB Actions workflow expected to build
+# the image. This is typically used later in the pipeline with tools like Cosign or Docker Scout to verify 
+#that a base image or artifact was genuinely built by this exact workflow
+
+#ISSUER: Sets GitHub's OPENID Connect (OIDC) token issuer URL (https://token.actions.githubusercontent.com),
+# pairing with IDENTITY to cryptographically verify workload signatures without static keys.
+
+#Gobs configuration (jobs:) release: names the job if: github.ref == 'refs/heads/main': Acts as a safeguard. 
+#Because the workflow includes workflow_dispatch (which lets you manually run a workflow from any branch in the 
+#GitHub UI), this condition ensures the release steps only run if the workflow was triggered from the main branch
+#runs-on: ubuntu-latest: provisions a fresh, hosted ubuntu virtual machine to execute the steps.
+
+#Workflow steps (steps:) chec out repository (actions/checkout@v6). Clones DockerStudy repository onto the 
+# ubuntu runner so the Dockerfile and Backstage source code are available to build
+
+#Log in to Docker Hub (docker/login-action@v4): authenticates into default registry (docker.io) using a 
+#non-sensitive repository variable (DOCKERHUB_USERNAME) and an encrypted secret (DOCKERHUB_TOKEN) so the
+#runner can push your final image
+
+#Log in to Docker Hardened Images (registry: dhi.io):authenticates to Docker's dedicated Docker Hardened 
+#Images (dhi.io) registry using the same Docker Hub credentials. This allows you Dockerfile to pull curated, 
+#security-hardened base images (e.g., dhi.io/...) during the build process. 
+
+#set up Docker Buildx
+#uses: docker/setup-buildx-action@v4: installs and configures Docker Buildx on runner. Buildx required here 
+#to generate software bill of materials (SBOM) and provenance attestations during the build
+
+#Generate candidate tags and labels id: meta & uses: docker/metadata-action@v6: automatically generates 
+#OCI-compliant labels (like build timestamp, git commit, and source repo URL) and image tags
+#images: ${{ env.IMAGE }}: targets docker.io/omarnader456/backstage-hardened
+#tags: type=sha: creates a tag based on the short Git commit SHA (e.g, backstage-hardened:sha-ab342d) 
+
+#Build, Attest, and Push the Image context & file: uses ./labs/backstage-lab as the build context directory 
+#and builds from ./labs/backstage-lab/Dockerfile
+#target: hardened: Targets a specific multi-stage buid stage named hardened inside the Dockerfile
+#platforms: linux/amd64: Builds the image specifically for 64-bit x86 Linux architecture
+#build-args: passes two Docker Hardened Images (dhi.io) into the Dockerfile's ARG instructions:
+  -BUILD_IMAGE=dhi.io/node:24-alpine3.23-sfw-dev (a dev variant containing build tools/ compilers for 
+  compiling Backstage
+  -RUNTIME_IMAGE=dhi.io/node:24-alpine3.23 (a minimal, stripped-down runtime image for the final production stage).
+#push: true: pushes the built image directly to Docker Hub 
+#sbom: true: generates a software bill of materials (SBOM) listing every package and dependency inside the
+# image and attaches them to the image manifest 
+#provenance: mode=max: generates detailed SLSA provenance attestations (recording exact build args, source 
+#commit, and environment) and attaches them to the image manifest.
+#tags & labels: applies the commit SHA tag and OCI labels generated int he meta step (steps.meta.outputs.*)
+
+#step 2 scans newly pushed candidate image for critical and high fixable vulnerabilities using Docker Scout, 
+#without blocking the pipeline if any are found uses: docker/scout-action@v1.26.0: runs the official docker 
+#scout githuba ction to perform security and supply-chain analysis command: cves: instructs Docker Scout to 
+#scan the image's packages and dependencies (from the sbom generated in the previous step) against known 
+#common vulnerabilities and exposures (CVEs) image: registry://${ env.IMAGE }}@$(( steps.build.outputs.digest 
+#}}: points DOcker Scout directly to the remote image on Docker Hub (registry://...) using its exact immutable
+# SHA-256 digest ( steps.build.outputs.digest ) rather than a mutable tag. This guarantees it scans the exact 
+# artifact just built.
+#only-severities: critical,high: filters the scan output to show only critical and high severity vulnerabilities,
+#ignoring medium and low ones to reduce noise.
+##only-fixed: true: further filters the results to report only vulnerabilities that already have an upstream
+#patch or fixed package version available (actionable issues you can fix by updating ependencies or base 
+#images). exit-code: false: prevents this step from failing the GitHub Actions job even if critical or high 
+#fixable CVEs are found. Instead of halting the build immediately, it logs the report in the workflow summary
+# so later policy or signing steps can inspect the results.
+
+#step3 is mandatory security gate that evaluates candidate image against custom Docker Scout policies, failing 
+#the entire workflow if any policy rule is violated
+#uses: docker/scout-action@v1.26.0: runs the docker scout github action
+#command: policy: evaluates the image against a set of supply-chain and security policies (such as no critical/high
+# fixable CVEs, running as non-root user, verified attestations, or approved base images).
+#image: registry://${{ env.IMAGE }}@$(( steps.build.outputs.digest }}: targets the exact candidate image pushed to
+#Docker Hub using its immutable SHA-256 digest (steps.build.outputs.digest )
+#policy-config: labs/backstage-lab/policies.json: point Docker scout to a custom local policy configuration file 
+#inside your repository (labs/backstage-lab/policies.json ), overriding or customizing the default DOcker Scout 
+#policies for this lab
+#exit-code: true: enforces the gate. If the candidate image fails any policy defined in policies.json. DOcker 
+#Scout returns a non-zero exit code, which immediately fails the GitHub Actions job and stops the workflow from
+# executing subsequent release/promotion steps.
+
+#section4 installs sigstore cosign ont he runner and cryptographically signs the verified Backstage container image
+# using keyless OIDC authentication
+##runs after scout custom policy gate passes, so only images that meet all rules in policies.json receive a 
+#cryptographic signature.
+#install cosign (sigstore/cosign-installer:
+ -uses: sigstore/cosign-installer@v4.1.2: downloads and adds the cosign cli tool to the ubuntu runner's PATH
+ -cosign-release: v3.1.3: pins the exact version of cosign (v3.1.3) to ensure reproducible, predictable builds
+
+#sign immuatbel image digest (cosign sign):
+ -env: DIGEST: ${{ steps.build.outputs.digest }}: maps the exact SHA-256 digest of the built image from the build
+  step into a local environment variable ($DIGEST).
+ -cosign sign --yes "${IMAGE}@${DIGEST}": 
+  - keyless OIDC signing: remember permissions: id-token: write from the top of the file? Cosign automatically detects
+    GitHub Actions' OIDC environment, requests a short-lived identity token from https://githubusercontent.com 
+    (ISSUER), and obtains a temporary signing certificate from Sigstore's certificate authority (Fulcio).
+  - Transparency Log: It records the signature and your workflow's exact IDENTITY 
+  (.../release-backstage.yml@refs/heads/main) in sigstore's public, tamper-evident transparency log (Rekor), 
+  then attaches the signature artifact to your image on Docker Hub. 
+   - ${IMAGE}@${DIGEST}: signs the immutable SHA-256 digest rather than a mutable tag so the signature is 
+   permanently bound to the exact image bytes 
+    - --yes: automatically confirms any interactive prompts (such as 
+   uploading to the Rekor transparency log) so the command runs non-interactively in CI.
+
+#step 6 extracts software bill of materials generated during the build, validates its format, and 
+#cryptographically signs it as a verifiable attestation attached to the image step 6 proves what software 
+#packages are inside the image so downstream consumers or admission controllers (like kyverno or OPA Gatekeeper) can
+#verify the SBOM hasn't been tampered with.
+
+run block commands
+#extract the SBOM (docker buildx imagetools inspect)
+docker buildx imagetools inspect "${IMAGE}@${DIGEST}" \
+  --format '{{ json .SBOM.SPDX }}' > sbom.spdx.json
+
+  # earlier build step (sbom:true), buildkit automatically attached an SPDX-formatted SBOM attestation to the image
+  # manifest on Docker Hub.
+
+ # the command queries the remote image's attestations using its immutable digest ( ${IMAGE}@${DIGEST} ),
+ # extracts the .SBOM.SPDX json payload via a Go template, and saves it locally as sbom.spdx.json .
+
+#validate extracted SBOM (jq -e)
+jq -e '.spdxVersion | startswith("SPDX-")' sbom.spdx.json
+
+#acts as a sanity check before signing. If the SBOM failed to generate or was empty (null), imagetools inspect 
+#might output null or invalid data.
+
+#jq -e checks that the .spdxVersion field starts with "SPDX-". The -e flag forces jq to exit with a non-zero error
+# code if the expression evaluates to false or null, halting the workflow so you don't accidentally sign an empty
+# or corrupted SBOM.
+
+#sign and attach sbom attestation (cosign attest)
+cosign attest --yes --type spdxjson \
+  --predicate sbom.spdx.json "${IMAGE}@${DIGEST}"
+
+ - cosign attest: wraps sbom.spdx.json inside an in-toto attestation statement, signs it using the same 
+ keyless GitHub OIDC identity (Fulcio + Rekor), and pushes the signed attestation artifact alongside the image 
+ on Docker Hub
+ 
+ - --type spdxjson: labels the attestation predicate type as SPDXJSON so verification tools know how to parse it
+
+ - --predicate sbom.spdx.json: supplies the validated SBOM file as the payload being attested to
+
+ - --yes: confirms non-interactive execution in CI
+
+#step 7 and 8 are cryptographic verification checks on the image signature and the sbom attestation beofre the 
+#pipeline finishes or promotes the release
+
+#IDENTITY and ISSUER environment variables defined as the top of the file finally come into play. becuase 
+#Cosign uses keyless OIDC certificates (meaning anyone with a GitHub account could theoretically sign their 
+#own image via sigstore), verifying a signature requires checking who requested the certificate.
+
+#verify image signature (cosign verify)
+cosign verify "${IMAGE}@${DIGEST}" \
+  --certificate-identity "${IDENTITY}" \
+  --certificate-oidc-issuer "${ISSUER}"
+
+ - pulls and checks artifacts: fetches the signature artifact attached to ${IMAGE}@${DIGEST} on docker hub, 
+ validates the cryptographic signature against the Fulcio certificate, and confirms the signature was logged in 
+ the Rekor transparency log
+
+ - --certificate-identity "${IDENTITY}": ensures the certificate was issued specifically to your exact 
+ workflow file on the main branch (https://github.com). If a forked repo or a different branch signed the 
+ image, verification fails
+
+ - --certificate-oidc-issuer "${ISSUER}": confirms the identity token came strictly from GitHub Actions
+ (https://githubusercontent.com)
+
+#verify the signed SBOM attestation (cosign verify-attestation)
+
+cosign verify-attestation "${IMAGE}@${DIGEST}" \
+  --type spdxjson \
+  --certificate-identity "${IDENTITY}" \
+  --certificate-oidc-issuer "${ISSUER}"
+
+ - cosign verify-attestation: performs exact same OIDC identity and issuer checks as above, but targets the attached
+   in-toto attestation rather than the container image signature itself.
+ 
+ - --type spdxjson: specifically looks for and validates the signed SPDX SBOM attestation created in step 6, 
+ ensuring that a legitimate, uncorrupted SBOM signed by your main branch workflow is present in the registry
+
+#stage 9 promotes the verified candidate image digest to the official 1.0 version release tag on Docker Hub without
+#rebuilding it, and logs the release details to the GitHub Actions run summary
+
+#final step after all policy evaluation, cosign signing, sbom attestation, and signature verification all succeed, 
+#so guaranteed to point to a fully vetted, signed artifact.
+
+# 1 promote the digest to the release tag (docker buildx imagetools create )
+
+docker buildx imagetools create \
+  --prefer-index=false \
+  --tag "${IMAGE}:${VERSION}" \
+  "${IMAGE}@${DIGEST}"
+
+ - docker buildx imagetools create: creates a new tag (docker.io/omarnader456/backstage-hardened:1.0) directly 
+   int he remote registry pointing to the existing immutable image digest (${IAMGE}@${DIGEST} ). Because it 
+   operates at the registry manifest level rather than pulling and re-pushing image layers, it is fast and 
+   preserves the exact SHA-256 digest that you just scanned and signed.
+
+ - --prefer-index=false: ensures that if the source reference is a single-platform image manifest (here 
+ linux/amd64) rather than a multi-arch OCI index, imagetools copies the manifest directly instead of wrapping 
+ it inside a new OCI index-which would alter the top-level digest and break signature verification against 1.0 tag.
+
+ - --tag "${IMAGE}:${VERSION}" " applies the 1.0 tag (env.VERSION) to the verified digest
+
+#write to the GitHub Actions summary ($GITHUB_STEP_SUMMARY)
+
+echo "released ${IAMGE}:${VERSION}" >> "$GITHUB_STEP_SUMMARY"
+echo "Image digest: ${DIGEST}" >> "$GITHUB_STEP_SUMMARY"
+
+$GITHUB_STEP_SUMMARY: a built-in GitHub Actions environment variable pointing to a special markdown file.
+Anything appended (>>) to it renders cleanly on the workflow run's summary page in the GitHub UI, giving you
+quick visibility into the published 1.0 tag and its exact immutable digest.
+
+#creating backstage scout policies.json
+nano labs/backstage-lab/policies.json
+
+{
+  "policies": [
+    {
+      "name": "approved-base-images",
+      "config": {
+        "allowed_base_images": [
+          "dhi.io/*"
+        ]
+      }
+    },
+    {
+      "name": "fixable-vulnerabilities",
+      "config": {
+        "severities": [
+          "CRITICAL",
+          "HIGH"
+        ],
+        "fixable_only": true,
+        "grace_period_days": 0
+      }
+    },
+    {
+       "name": "copyleft-license",
+       "enabled": false
+    }
+  ]
+}
+
+Policy	Purpose
+approved-base-images	Restricts permitted base images to Docker Hardened Images
+fixable-vulnerabilities	Rejects images with critical or high vulnerabilities that have available fixes
+grace_period_days: 0	Enforces the vulnerability requirement immediately
+copyleft-license	Disables the copyleft license restriction for this lab
+
+#other built-in scout policies are enabled by default
+include:
+checks for 
+-non-root execution
+-supply chain attestations
+-outdated base images
+- high-profile vulnerabilities
+
+#backstage kyverno policy
+
+creating policy added to existing kyverno config
+mkdir -p k8s
+nano k8s/require-signed-backstage.yaml
+
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+
+metadata:
+  name: require-signed-backstage
+
+spec:
+  validationActions: [Deny]
+
+  webhookConfiguration:
+    timeoutSeconds: 30
+
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: production
+
+  matchImageReferences:
+    - glob: "docker.io/omarnader456/backstage-hardened:*"
+    - glob: "docker.io/omarnader456/backstage-hardened@*"
+
+  validationConfigurations:
+    mutateDigest: false
+
+  attestors:
+    - name: backstageReleaseWorkflow
+      cosign:
+        keyless:
+          identities:
+            - subject: https://github.com/omarnader456/DockerStudy/.github/workflows/release-backstage.yml@refs/heads/main
+              issuer: https://token.actions.githubusercontent.com
+
+        ctlog:
+          url: https://rekor.sigstore.dev
+
+  attestations:
+    - name: sbom
+      intoto:
+        type: https://spdx.dev/Document
+
+  validations:
+    - expression: >-
+        images.containers.all(image,
+        image.contains('@sha256:'))
+      message: backstage image must be referenced by digest, not by tag
+
+    - expression: >-
+        images.containers.map(image,
+        verifyImageSignatures(image,
+        [attestors.backstageReleaseWorkflow])).all(e, e > 0)
+      message: Backstage image must be signed by the backstage release workflow on main
+
+    - expression: >-
+      images.containers.map(image,
+      verifyAttestationSignatures(image,
+      attestations.sbom,
+      [attestors.backstageReleaseWorkflow])).all(e, e > 0)
+    message: Backstage image must carry an SBOM attestation signed by the Backstage release workflow
+
+
+#kyverno imagevalidatingpolicy supports matching specific image references, keyless cosign identities and signed
+#in-tot attestations
+
+kyverno enforces
+-kubernets pod creation request
+  -is backstage image referenced by figest 
+    -yes continue
+    -no deny
+  -is iamge signed by release-backstage.yml on main
+    -yes continue
+    -no deny
+  -does image have signed spdx sbom
+    -yes continue
+    -no deny
+
+#specifically forbackstage image in production anemspace, not general policy requiring every image in that namespace 
+#to be signed
+
+#validations shown target images.containers; broader enforcement covering initialization and ephemeral containers
+#should separately be considered for a real production environment.
+
+#committing and pushing backstage project
+
+git rev-parse --show-toplevel
+
+//shows absolute path to root directory of current git repository's working tree
+
+git -C labs/backstage-lab rev-parse --show-toplevel
+
+//same as previouse command
+
+ git -C <dir>: Runs the Git command as if it were started in <dir> instead of your current working directory. 
+ rev-parse: A Git plumbing command used to inspect and normalize repository paths, revisions, and 
+configuration details.  --show-toplevel: Outputs the absolute path of the top-level directory of the working 
+tree (the parent folder of .git).
+
+gti status
+//shows unstagged files (not including those in .gitignore)
+

@@ -1,0 +1,163 @@
+name: release-backstage
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'labs/backstage-lab/**'
+      - '.github/workflows/release-backstage.yml'
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  IMAGE: docker.io/omarnader456/backstage-hardened
+  VERSION: "1.0"
+
+  IDENTITY: https://github.com/omarnader456/DockerStudy/.github/workflows/release-backstage.yml@refs/heads/main
+  ISSUER: https://token.actions.githubusercontent.com
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    steps:
+
+      - name: Check out the repository
+        uses: actions/checkout@v6
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v4
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Log in to Docker Hardened Images
+        uses: docker/login-action@v4
+        with:
+          registry: dhi.io
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Tag the candidate with the commit
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: type=sha
+
+      # 1. Build, attest and push the candidate
+
+      - name: Build and push Backstage
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: ./labs/backstage-lab
+          file: ./labs/backstage-lab/Dockerfile
+
+          target: hardened
+
+          platforms: linux/amd64
+
+          build-args: |
+            BUILD_IMAGE=dhi.io/node:24-alpine3.23-sfw-dev
+            RUNTIME_IMAGE=dhi.io/node:24-alpine3.23
+
+          push: true
+
+          sbom: true
+          provenance: mode=max
+
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      # 2. Analyze fixable vulnerabilities
+
+      - name: Analyze vulnerabilities
+        uses: docker/scout-action@v1.26.0
+        with:
+          command: cves
+          image: registry://${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          only-severities: critical,high
+          only-fixed: true
+          exit-code: false
+
+      # 3. Enforce Scout security policies
+
+      - name: Evaluate policy
+        uses: docker/scout-action@v1.26.0
+        with:
+          command: policy
+          image: registry://${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          policy-config: labs/backstage-lab/policies.json
+          exit-code: true
+
+      # 4. Install Cosign
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v4.1.2
+        with:
+          cosign-release: v3.1.3
+
+      # 5. Sign the immutable image digest
+
+      - name: Sign the image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+
+      # 6. Extract and sign the SBOM
+
+      - name: Attest the SBOM
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          docker buildx imagetools inspect "${IMAGE}@${DIGEST}" \
+            --format '{{ json .SBOM.SPDX }}' > sbom.spdx.json
+
+          jq -e '.spdxVersion | startswith("SPDX-")' sbom.spdx.json
+
+          cosign attest --yes --type spdxjson \
+            --predicate sbom.spdx.json "${IMAGE}@${DIGEST}"
+
+      # 7. Verify the image signature
+
+      - name: Verify the signature
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          cosign verify "${IMAGE}@${DIGEST}" \
+            --certificate-identity "${IDENTITY}" \
+            --certificate-oidc-issuer "${ISSUER}"
+
+      # 8. Verify the signed SBOM attestation
+
+      - name: Verify the SBOM attestation
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          cosign verify-attestation "${IMAGE}@${DIGEST}" \
+            --type spdxjson \
+            --certificate-identity "${IDENTITY}" \
+            --certificate-oidc-issuer "${ISSUER}"
+
+      # 9. Publish the verified release
+
+      - name: Publish the release tag
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          docker buildx imagetools create \
+            --prefer-index=false \
+            --tag "${IMAGE}:${VERSION}" \
+            "${IMAGE}@${DIGEST}"
+
+          echo "Released ${IMAGE}:${VERSION}" >> "$GITHUB_STEP_SUMMARY"
+          echo "Image digest: ${DIGEST}" >> "$GITHUB_STEP_SUMMARY"

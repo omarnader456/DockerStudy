@@ -1,0 +1,64 @@
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+
+metadata:
+  name: require-signed-backstage
+
+spec:
+  validationActions: [Deny]
+
+  webhookConfiguration:
+    timeoutSeconds: 30
+
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: production
+
+  matchImageReferences:
+    - glob: "docker.io/omarnader456/backstage-hardened:*"
+    - glob: "docker.io/omarnader456/backstage-hardened@*"
+
+  validationConfigurations:
+    mutateDigest: false
+
+  attestors:
+    - name: backstageReleaseWorkflow
+      cosign:
+        keyless:
+          identities:
+            - subject: https://github.com/omarnader456/DockerStudy/.github/workflows/release-backstage.yml@refs/heads/main
+              issuer: https://token.actions.githubusercontent.com
+
+        ctlog:
+          url: https://rekor.sigstore.dev
+
+  attestations:
+    - name: sbom
+      intoto:
+        type: https://spdx.dev/Document
+
+  validations:
+    - expression: >-
+        images.containers.all(image,
+        image.contains('@sha256:'))
+      message: Backstage image must be referenced by digest, not by tag
+
+    - expression: >-
+        images.containers.map(image,
+        verifyImageSignatures(image,
+        [attestors.backstageReleaseWorkflow])).all(e, e > 0)
+      message: Backstage image must be signed by the Backstage release workflow on main
+
+    - expression: >-
+        images.containers.map(image,
+        verifyAttestationSignatures(image,
+        attestations.sbom,
+        [attestors.backstageReleaseWorkflow])).all(e, e > 0)
+      message: Backstage image must carry an SBOM attestation signed by the Backstage release workflow
