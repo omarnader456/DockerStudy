@@ -1026,3 +1026,18 @@ tree (the parent folder of .git).
 gti status
 //shows unstagged files (not including those in .gitignore)
 
+/stage files
+git add .github/workflows/release-backstage.yml
+git add labs/backstage-bootstrap/
+git add labs/backstage-lab/
+git add k8s/require-signed-backstage.yaml
+
+//review committed files
+
+git diff --cached --stat
+
+// leaving out docker hub tokens, .env files containing secrets, private keys, node_modules,a nd build artifacts
+
+git commit -m "hardened bacjstage app and secure release pipeline for lesson 10"
+
+

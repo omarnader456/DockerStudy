@@ -145,11 +145,26 @@ jobs:
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          cosign verify-attestation "${IMAGE}@${DIGEST}" \
-            --type "https://spdx.dev/Document"  \
-            --certificate-identity "${IDENTITY}" \
-            --certificate-oidc-issuer "${ISSUER}"
+          for attempt in {1..6}; do
+            echo "SBOM verification attempt ${attempt}/6"
 
+            if cosign verify-attestation "${IMAGE}@${DIGEST}" \
+              --type "https://spdx.dev/Document"  \
+              --certificate-identity "${IDENTITY}" \
+              --certificate-oidc-issuer "${ISSUER}"
+              >/dev/null; then
+              echo "SBOM attestation successfully verified"
+              exit 0
+            fi
+
+            if [ "$attempt" -lt 6 ]; then
+              echo "verification failed. Retrying in 15 seconds..."
+              sleep 15
+            fi
+          done
+
+          echo "::error::SBOM attestation verification failed after 6 attempts"
+          exit 1
       # 9. Publish the verified release after security checks pass
 
       - name: Publish the release tag
