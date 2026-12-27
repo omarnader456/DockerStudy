@@ -1041,3 +1041,323 @@ git diff --cached --stat
 git commit -m "hardened bacjstage app and secure release pipeline for lesson 10"
 
 
+//push changes to github repo which automatically triggers workflow release because the release auotomatically
+//triggers when pushing to main
+
+git push origin main
+
+//monitor ne run
+gh run watch
+
+//i had like 3 main problems that i was able to fix
+
+//problem 1 TS18003 error
+
+//.dockerignore file had packages/*/src and plugins, which basically excluded from the app's Typescript source code
+//from Docker build context
+//excluded
+packages/app/src/
+packages/backend/src/
+
+//and excluded plugins
+
+//what happened was that in Dockerfile (one that downloads all the app dependencies in a container instead of 
+//downlaoding node and all appd ependencies on my machine host os), when COPY --chown=1000:1000 was carried out,
+//none of the source files were copied into /app.
+
+//subsequent execution of
+RUN yarn tsc
+
+// typescript compiler reads tsconfig.json but cannot find any source files to compile
+
+//the second problem was fixable high and critical vulnerabilities because of one npm package:
+pkg:npm/tar@6.2.1
+
+//some of the vulnerability reports require upgrading to atleast version 8.0.2. However, version also introduces
+//breaking API changes compared to earlier versions. 
+
+//locating where vulnerable package is on system
+
+//set env variables
+
+export IMAGE="docker.io/omarnader456/backstage-hardened"
+export DIGEST="sha256:<digest>"
+
+// --locations flag in scout cves command displays file paths where scout identified the vulnerable package. 
+
+docker scout cves \
+--only-package-type npm \
+--only-severity critical,high \
+--locations \
+"registry://${IMAGE}@${DIGEST}"
+
+//yarn and node.js not installed on host os; a container (with -it used to start it for interactive terminal) was used
+// reusing container used for bootstrapping
+
+cd ~/dockerstudy/labs/backstage-lab
+
+docker run --rm -it \
+--user "${id -u):$(id- -g)" \
+-e HOME=/tmp \
+-e COREPACK_HOME=/tmp/corepack \
+-e YARN_ENABLE_GLOBAL_CACHE=true \
+--mount type=bind,source="$(pwd)",target=/workspace \
+--workdir /workspace \
+backstage-bootstrap:1.0
+
+//inside cotnainer 
+yarn why tar
+//specifically vulnerable version
+yarn why tar@6.2.1
+
+//-R flag to previouse command for recursive dependency path
+
+//yarns why command identifies which dependencies require a particular package. Recursive option displays
+//paths across the application's workspaces.
+
+//the tar package introduces a transitive dependency vulnerability, becuase the vulnerable package is introduced 
+//indirectly through another dependency
+
+//identifying parent dependency
+yarn why cacache
+yarn why cacache -R
+yarn why node-gyp
+yarn why node-gyp -R
+
+//also
+yarn why make-fetch-happen
+
+//check available  packages with
+npm view cacache@20.0.4 \
+version engines dependencies --json
+
+npm view node-gyp@13.2.0 \
+version engines dependencies --json
+
+node --version
+
+
+// node-gyp was declared in two places version ^10.0.0
+in
+package.json
+packages/backend/package.json
+
+//that allowed a vulnerable dependency tree containing tar@6.2.1
+
+//the solution was to use node-gyp 13.2.0
+reasons
+// uses tar@^8.0.2
+//doesn't declare make-fetch-happen as a dependency
+// used already by several other packages in Backstage project
+// supports current node.js version
+
+//applying fix
+//inspecting existing declaration in bootstrap container
+grep -n '"node-gyp"' \
+package.json \
+packages/backend/package.json
+
+//upgrading node-gyp
+yarn up node-gyp@13.2.0 \
+--exact \
+--mode=update-lockfile
+
+//yarn up upgrades declared dependencies across the project's workspaces
+//node-gyp@13.2.0 selects the specified release
+// --exact pins the dependency to that exact version
+// --mode=update-lockfile updates dependency resolutions without performing a full dependency linking and build
+
+//verify updated node-gyp package with 
+grep -n '"node-gyp"' \
+package.json \
+packages/backend/package.json 
+
+//again all this done in container because node not installed on host os, only got image of node so need to 
+//make sure the dependencies and plugins are all obtained, run in the container
+
+//checking dependency tree
+yarn why node-gyp
+
+yarn why cacache
+
+yarn why tar
+
+yarn why make-fetch-happen
+
+//now rebuild the docker hardened image
+
+//exit container also (no longer needed)
+
+exit
+
+//navigate to Dockerfile location in directory tree
+cd ~/dockerstudy/labs/backstage-lab
+
+//also checking that DHI development image meets the new node-gyp node.js requirement
+
+docker run --rm \
+--entrypoint node \
+dhi.io/node:24-alpine3.23-sfw-dev \
+--version
+
+//now rebuild
+docker build \
+--pull \
+--target hardened \
+--build-arg BUILD_IMAGE=dhi.io/node:24-alpine3.23-sfw-dev \
+--build-arg RUNTIME_IMAGE=dhi.io/node:24-alpine3.23 \
+--progress=plain \
+-t backstage:dhi-local .
+
+//no need for --no-cache flag because docker automatically invalidates relevant dependency and compilatuopn layers
+//automatically because package.json and yarn.lock changed
+
+//scanning new image
+docker scout cves \
+--only-severity critical,high \
+--only-fixed \
+--locations \
+local://backstage:dhi-local
+
+//also same test without --only-fixed to see cves high and critical for packages withut fixes.
+
+//test to ensure better-sqlite3 not broken by node-gyp (node-gyp responsible for compiling native Node.js addons).
+
+docker run --rm \
+ --entrypoint node \
+ backstage:dhi-local \
+ -e 'const r = require("node:module").createRequire("/app/packages/backend/package.json"); const DB = r("better-sqlite3"); 
+const db = new DB(":memory:"); console.log(db.prepare("SELECT 1 AS ok").get());'
+
+//stage and commit and push changes to main on remote repo on github
+
+//first check changes with
+git diff --stat
+
+git diff -- \
+labs/backstage-lab/package.json \
+labs/backstage-lab/packages/backend/package.json \
+labs/backend-lab/yarn.lock 
+
+//stage modified files with 
+git add \
+labs/backstage-lab/package.json \
+labs/backstage-lab/packages/backend/package.json \
+labs/backstage-lab/yarn.lock
+
+//commit
+git commit -m "upgraded node-gyp redeidation for transitive cve"
+
+//push
+git push origin main
+
+
+//monitoring workflow
+gh run watch
+
+gh run list --workflow release-backstage.yml
+
+//my final problem was that verifying the SBOm attestation step would always fail. what i later found out that 
+//the docker hub repo would successfully build and contain all the attestations, including the SBOm, and 
+//verification with cosigna lso succeeded. The solution was to introduce retries in the github actions release 
+//workflow file and retry multiple times iuntil attestation of sbom verification step was passed
+
+//checking error with
+gh run view <id> --log-failed
+
+//sanity check involved changing type from spdxjson to https://spdx.dev/Document
+
+//also for sanity check, cosign version upgraded
+uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: v3.1.7
+
+//also used jq -e comamnd to make sure extracted json SBOm had an SPDX version before signing (null check)
+
+ 
+//also ORAS used inside a container to isnpect registry artifacts 
+docker run --rm \
+ghcr.io/oras-project/oras:v1.3.0 \
+discover "${IMAGE}@${DIGEST}"
+
+//discover command lists artifacts referencing a particular image manifest in a registry
+
+//tests for two sigstore bundles associated with image digest
+
+//then verifyong sbom again with
+cosign verify-attestation \
+--type "https://spdx.dev/Document" \
+--certificate-identity "${IDENTITY}" \
+--certificate-oidc-issuer "${ISSUER}" \
+"${IMAGE}@${DIGEST}" > /dev/null 
+
+echo "exit code: $?"
+
+//exit code 0 in echo command means verification succeeded
+
+//solving registry propagationd delay (for loop retires and sleep cycles between retries).
+
+//the reason was that githuba ctions workflow attempted verification a few seconds after uploading SBOM attestation
+// signed SBOM not yet discoverable when Cosign queried Docker Hub
+
+//eventual consistency, where newly stored artifact takes some time to become visible to subsequent registry requests.
+
+//step 8 replaced 
+run: |
+          for attempt in {1..6}; do
+            echo "SBOM verification attempt ${attempt}/6"
+
+            if cosign verify-attestation "${IMAGE}@${DIGEST}" \
+              --type "https://spdx.dev/Document" \
+              --certificate-identity "${IDENTITY}" \
+              --certificate-oidc-issuer "${ISSUER}" \
+              > /dev/null; then
+
+              echo "SBOM attestation successfully verified"
+              exit 0
+            fi
+
+            if [ "$attempt" -lt 6 ]; then
+              echo "Verification failed. Retrying in 15 seconds..."
+              sleep 15
+            fi
+          done
+
+          echo "::error::SBOM attestation verification failed after 6 attempts"
+          exit 1
+
+
+//after comit and push and verification with
+gh run watch
+
+//verify published image release with
+docker buildx imagetools inspect \
+docker.io/omarnader456/backstage-hardened:1.0
+
+store digest in variable 
+export DIGEST=$(docker buildx imagetools inspect \
+"${IMAGE}:1.0" | awk '$1 == "DIGEST:" {print $2; exit}')
+
+- docker buildx imagetools inspect "${IMAGE}:1.0": Queries the container registry and prints several lines of metadata, including a line that looks like Digest: sha256:abcd1234....
+- |: Redirects that standard output (stdout) into the standard input (stdin) of the next command instead of printing it to the terminal.
+- awk '$1 == "Digest:" {print $2; exit}': Reads the piped text line by line, finds the first line where the first column ($1) is "Digest:", prints only the second column ($2, the hash itself), and immediately stops (exit).
+- export DIGEST=$(...): Captures that single printed hash and saves it as an environment variable for subsequent commands
+
+//check with
+echo "$DIGEST"
+
+//verify signatures with
+cosign verify "${IMAGE}@${DIGEST}" \
+--certificate-identity "${IDENTITY}" \
+--certificate-oidc-issuer "${ISSUER}"
+
+//verify sbom  attestation
+cosign verify-attestation "${IMAGE}@${DIGEST}" \
+--type "https://spdx.dev/Document" \
+--certificate-identity "${IDENTITY}" \
+--certificate-oidc-issuer "${ISSUER}" \
+> /dev/null
+
+echo "exit code: $?"
+
+
