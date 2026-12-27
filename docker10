@@ -1360,4 +1360,299 @@ cosign verify-attestation "${IMAGE}@${DIGEST}" \
 
 echo "exit code: $?"
 
+//now checking minikube for kubernetes deployment
+minikube status
+
+//if not started , start with
+minikube start
+
+//check kubernetes context and nodes
+kubectl config current-context
+kubectl get nodes
+
+//checking kyverno
+kubectl get pods -n kyverno
+
+//controller version
+kubectl get deployments -n kyverno \
+-o custom-columns='NAME:.metadata.name,IMAGE:.spec.template.spec.containers[*].image'
+
+//checking policy api available
+kubectl api-resources --api-group=policies.kyverno.io
+
+kubectl get imagevalidatingpolicies
+
+//new namespace; avoids interfering with application in the production namespace
+
+kubectl create namespace backstage-lab
+
+//new dir for kubernetes management
+//from root (cd ~/dockerstudy)
+mkdir -p k8s/backstage
+
+//keeping kubernetes manifest in k8s/backstage avoids triggering release github actions workflow each time we 
+//push to main with just edits for kubernetes stuff.
+
+//kyverno security policy
+
+nano k8s/backstage/kyverno-policy.yaml
+
+apiVersion:policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+
+metadata:
+  name: require-signed-backstage
+
+spec:
+  validationActions: [Deny]
+  
+  failurePolicy: Fail
+
+  webhookConfiguration:
+    timeoutSeconds: 30
+
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: backstage-lab
+
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources:
+          - pods
+          - pods/ephemeralcontainers
+
+  matchImageReferences:
+    - glob: "*"
+
+  validationConfigurations:
+    mutateDigest: false
+    verifyDigest: true
+    required: true
+
+  attestors:
+    - name: releaseworkflow
+      cosign:
+        keyless:
+          identities:
+            - subject: https://github.com/omarnader456/Dockerstudy/.github/workflows/release-backstage.yml@refs/heads/main
+              issuer: https://token.actions.githubusercontent.com
+
+        ctlog:
+          url: https://rekor.sigstore.dev
+
+  attestations:
+    - name: sbom
+      intot:
+        type: https://spdx.dev/Document
+
+  variables:
+    - name: podImageReferences
+      expression: >-
+        object.spec.containers.map(c, c.image) +
+        (has(object.spec.initContainers) ?
+          object.spec.initContainers.map(c, c.image) : []) +
+        (has(object.spec.ephemeralContainers) ?
+          object.spec.ephemeralContainers.map(c, c.image) : [])
+
+  validations:
+    - expression: >-
+        variables.podImageReferences.all(image,
+          image.matches('^docker[.]io/omarnader456/backstage-hardened@sha256:[0-9a-f]{64}$'))
+      message: >-
+        only backstage images from the approved repository,
+        referenced by sha256 digest, are permitted.
+
+    - expression: >-
+        (images.containers + images.initContainers + images.ephemeralContainers)
+          .all(image, verifyImageSignatures(image,
+          [attestors.releaseWorkflow]) > 0)
+      message: >-
+        Image must be signed by the Backstage release workflow on main
+
+    - expression: >-
+        (images.containers + images.initContainers + images.ephemeralContainers)
+          .all(image, verifyAttestationSignatures(image,
+          attestations.sbom, [attestors.releaseWorkflow]) > 0)
+      message: >-
+        Image must carry a signed SPDX SBOM attestation
+        from the backstage release workflow.
+
+ 
+//the yaml file defines kyverno imagevalidatingpolicy, kubernetes admission control policy that blocks 
+//unverified container images from running in backstage-lab namespace
+
+//resource header
+  - apiVersion: policies.kyverno.io/v1 & kind: ImageValidatingPolicy: tells kubernetes to use kyverno's dedicated
+    policy type for container image signatures and supply-chain attestations before admitting resources into
+    the cluster
+  
+  -metadata.name: require-signed-backstage: gives cluster-wide policy a unique identifier
+
+//policy enforcement and webhook behavior (spec)
+
+  - validationActions: [Deny]: enforces policy strictly. if pod's image fails signature or attestation checks, 
+  kubernetes rejects the request instead of just logging a warning.
+
+  - failurePolicy: Fail: implements fail-closed security posture. If kyverno admissionw ebhook unreachable, crashes,
+    or errors out, kubernetes blocks the pod creation rather than letting an unverified image slip through
+
+  - webhookConfiguration.timeoutSeconds: 30: gives kyverno webhook up to 30 seconds to fetch image metadata,
+    check Rekor transparency logs, and verify Cosign signatures before timing out. 
+
+//target scope
+
+  - namespaceSelector: restricts the policy strictly to resources inside the backstage-lab namespace (uses
+    built-in kubernetes.io/metadata.name label that kubernetes automatically adds to every namespace).
+
+  - resourceRules: defines exact kubernetes API events that trigger this check: -apiGroups: [""] & 
+    apiVersions: [v1]: Targets core kubernetes v1 resources -operations: [CREATE, UPDATE]: Runs the check 
+    whenever a pod is newly created or modified -resources: [pods, pods/ephemeralcontainers]: inspects both 
+    standard containers inside pods and any temporary debugging containers (kubectl debug) attached to running 
+    pods.
+
+
+//cryptographic verification rules
+
+//image matching and gigest settings
+
+  - matchImageReferences: [glob: "*"]: Applies these verification rules to every container image deployed inside
+    the backstage-lab namespace, regardless of registry or repository name
+  
+  - validationConfigurations: 
+    mutateDigest: false: tells kyverno not to rewrite image tags (like :1.0) into immutable @sha256:... digest
+    inside the pod manifest
+
+  - verifyDigest: true: Requires that the image reference resolves to a verified cryptographic digest before 
+    admission.
+
+  - required: true: enforces that images matched must pas validation (no bypass to the check)
+
+//signature Verification (attestors)
+(verifies keyless cosign signature created during release workflow)
+
+  - name: releaseWorkflow: assigns a local name to this attestor so you can reference it later in CEL 
+  validation rules.
+
+  - cosign.keyless.identities: checks the short-lived fulcio signing certificate embedded in the signature against 
+    two strict OIDC claims:
+
+    - subject: confirms the image was signed specifically by release-backstage.yml workflow running on the 
+    main branch of omarnader456/Dockerstudy
+
+    - issuer: confirms github actions oidc provider (https://token.actions.githubusercontent.com) minted the 
+    identtity token
+
+
+  ctlog.url: https://rekor.sigstore.dev: verifies that a tamper-evident timestamped entry for this signature 
+  exists in Sigstore's public Rekor transparency log, proving the signature was created while short-lived 
+  certificate was valid
+
+//supply-chain metadata (attestations)
+
+  - name: sbom: names this attestation check for use in validation expressions.
+  - intoto.type: https://spdx.dev/Document: instructs kyverno to look for an in-tot attestation to the image
+    in the registry that contains an spdx software bill of materials (sbom) (and verify it using your attestors
+     configuration).
+
+//common expression language to enforce three strict rules on every container in a pod before kubernetes lets it run
+
+ -Helper variable (variables)\
+   -podImageReferences: collects a single combined list of every image string specified in the pod manifest across:
+      -standard containers
+      -initContainers (if present)
+      -ephemeralContainers (if present)
+
+ -Enforcement Rules (validations)
+    -every expression must evaluate to treu for all contaienrs (.all(..), or kubernetes blocks the pod and returns 
+     the corresponding message:
+
+      1. approved repository and immutable digest check -expression: checks each raw image string against the 
+        regex ^docker[.]io/omarnader456/backstage-hardened@sha256:[0-9a-f]{64}$
+         enforces exact image fro  docker hub repository. references immutable 64 character sha256 digest. 
+         rejects mutable tags like :1.0. same as mutateDigest: false
+
+      2.  cryptographic image signatire check expression (images.containers + images.initContainers + 
+          images.ephemeralContainers).all(image, verifyImageSignatures(image, [attestors.releaseWorkflow]) > 0)
+          uses kyverno built-in images metadata verifyImageSignatures function; verifies every image has atleast 
+          one valid Cosign key;ess signature matching releaseworkflow attestor (signed by reales-backstage.yml
+          on main and recorded in Rekor)
+
+      3.  signed SBOM attestation check
+          expression verifyAttestationSignatures(image, attestations.sbom, [attestors.releaseWorkflow]) >0
+          confirms that every image has atleast one valid in-tot spdx sbom attestation (attestations.sbom) attached
+          to it in the registry, and that the attestation itself was cryptographically signed by releaseworkflow.
+
+//validate against api server with sry run
+
+kubectl apply --dry-run=server \
+-f k8s/backstage/kyverno-policy.yaml 
+//if success then create
+
+kubectl apply -f k8s/backstage/kyverno-policy.yaml
+
+//check its status
+kubectl get imagevalidatingpolicies
+
+//wait till the require-signed-backstage policy imagevalidating policy is available before creating app
+
+kubectl describe imagevalidatingpolicy require-signed-backstage
+
+//had an error
+//problem came from ephemeral containerresource included in previous policy
+//reporting controller lacked permission for ephemeral container subresource
+
+//ephemeral cpontainers are temporary containers used for debugging running pods, typically throguh kubectl debug. 
+//managed through special pod subresource
+
+//solutions was to keep ephemeral container to prevent someone froma dding unsigned dubugging container to 
+//existing pod, but to disable periodic background scanning for this policy.
+
+spec:
+  validationActions: [Deny]
+
+  failurePolicy: Fail
+
+  evaluation:
+    admission:
+      enabled: true
+    background:
+      enabled: false
+
+
+//tradeoff is that this policy no longer periodically evaluates previously created resources in background. 
+//Admission enforcement for new requests remains enabled.
+
+reapply olicy
+kubectl apply -f k8s/backstage/kyverno-policy.yaml
+
+wait for rediness:
+kubectl wait \
+--for=jsonpath='{.status.conditionStatus.ready}'=true \
+imagevalidatingpolicy/require-signed-backstage \
+--timeout=120s
+
+kubectl get imagevalidatingpolicies
+
+//verification
+export IMAGE=<image>
+export DIGEST=<sha256 hash>
+
+kubectl run test-signed \
+-n backstage-lab \
+--image="${IMAGE}@${DIGEST}" \
+--restart=Never \
+--dry-run=server
+
+//also test failed result with
+kubectl run test-tag \
+-n backstage-lab \
+--image="${IMAGE}:1.0" \
+--restart=Never \
+--dry-run=server
+
+
+
 
